@@ -1,0 +1,17 @@
+name: 功能建议 / Feature request
+description: 建议改进 Airhand 鸿蒙端
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景
+      description: 说明你想完成什么，以及当前遇到的不便。
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 希望的操作或表现
+      description: 描述你希望在 Airhand 鸿蒙端怎样完成这件事。
+    validations:
+      required: true

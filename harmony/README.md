@@ -1,6 +1,6 @@
 # Airhand for HarmonyOS
 
-[Airhand](../README.zh-CN.md) 的 HarmonyOS 原生控制端。支持折叠屏布局、触控板和直触、系统输入法、长按离线听写、远端声音和双向文字剪贴板。需要一台 Airhand 中继和已运行 Airhand 的被控设备。
+[Airhand](https://github.com/sqlpxc/airhand) 的 HarmonyOS 原生控制端。支持折叠屏布局、触控板和直触、系统输入法、长按离线听写、远端声音和双向文字剪贴板。需要一台 Airhand 中继和已运行 Airhand 的被控设备。
 
 ## 连接电脑
 

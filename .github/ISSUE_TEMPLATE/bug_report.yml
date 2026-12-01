@@ -1,0 +1,38 @@
+name: 问题反馈 / Bug report
+description: 报告 Airhand 鸿蒙端的连接、显示、输入或构建问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issue 是公开的。请遮盖日志和截图里的中继地址、证书指纹、控制码、配对码及其他凭据，签名材料请保存在本地。
+  - type: textarea
+    id: environment
+    attributes:
+      label: 使用环境
+      description: 填写与问题有关的设备和版本。构建问题请注明 DevEco Studio 和 SDK 版本。
+      placeholder: |
+        Airhand 鸿蒙端版本或提交
+        手机型号和鸿蒙版本
+        被控端系统与 Airhand 版本
+        中继版本或提交
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 说明从哪里开始、做了哪些操作。若与折叠屏有关，请注明内屏、外屏和横竖屏状态。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 实际表现和预期结果
+      description: 写下实际看到的现象、界面提示或错误消息，以及预期发生什么。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图
+      description: 如有，请附与问题相关且已去掉私人信息的片段。
