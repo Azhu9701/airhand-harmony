@@ -59,6 +59,7 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 | Android 7+ 手机 / 平板 | ✅ | ✅ | 开启无障碍服务后才能被操作，否则只能被看；控制端同一时间连一台 |
 | Android TV / Google TV | — | 只看画面 | 全部用遥控器操作 |
 | iOS / iPadOS 17+ | 只能被看 | ✅ | 共享本机用系统的屏幕广播；iOS 不允许别的应用操作本机 |
+| HarmonyOS 6.0+（ARM64） | — | ✅ | [Airhand for HarmonyOS](harmony/README.md) 支持折叠屏布局和自建中继 |
 | 浏览器（网页控制台） | — | ✅ | Chrome / Edge、Safari 16.4+、Firefox 130+ |
 
 各平台的已知问题见[已知限制](docs/limitations.zh-CN.md)。

@@ -1,0 +1,16 @@
+.hvigor/
+.idea/
+build/
+entry/build/
+entry/.cxx/
+oh_modules/
+local.properties
+signing.local.json
+/build-profile.json5
+
+# Local device signing files
+*.p12
+*.pfx
+*.p7b
+*.cer
+*.jks

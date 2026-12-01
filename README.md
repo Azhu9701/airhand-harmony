@@ -59,6 +59,7 @@ See [How it works → Video](docs/architecture.md#video) for details.
 | Android 7+ phones / tablets | ✅ | ✅ | Can only be watched until the accessibility service is turned on; the controller connects to one device at a time |
 | Android TV / Google TV | — | View only | Operated entirely with the remote |
 | iOS / iPadOS 17+ | View only | ✅ | Sharing uses the system screen broadcast; iOS doesn't allow controlling the device |
+| HarmonyOS 6.0+ (ARM64) | — | ✅ | [Airhand for HarmonyOS](harmony/README.md) supports foldable layouts and a self-hosted relay |
 | Browser (web console) | — | ✅ | Chrome / Edge, Safari 16.4+, Firefox 130+ |
 
 See [Known limitations](docs/limitations.md) for platform-specific caveats.
