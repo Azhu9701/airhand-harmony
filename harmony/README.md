@@ -1,4 +1,5 @@
 # Airhand for HarmonyOS
+![Airhand 首页](../docs/screenshots/phone-home.png)
 
 [Airhand](https://github.com/sqlpxc/airhand) 的 HarmonyOS 原生应用，用于远程操控电脑和共享手机屏幕。手机操控电脑时，支持折叠屏布局、触控板和直触、系统输入法、长按离线听写、远端声音和双向文字剪贴板。两台设备需要运行 Airhand 并连接同一台中继。
 
