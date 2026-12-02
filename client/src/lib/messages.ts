@@ -45,6 +45,9 @@ export function updateProblemText(p: UpdateProblem): string {
 }
 
 export function noticeText(n: SessionNotice): string {
+  if (n.kind === "captureFailed" && n.detail === "Waiting for screen sharing confirmation on the HarmonyOS device") {
+    return t("notice.waitingForHarmonyShare");
+  }
   if (n.kind === "fileError") return t("notice.fileError", { name: n.name, reason: t(`fileError.${n.error}` as const) });
   const { kind, ...params } = n;
   return t(`notice.${kind}` as const, params);

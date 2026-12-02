@@ -5,8 +5,9 @@
 // 剪贴板由 Rust 同步这台电脑的。
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Backend, PopoutFrames, SavedDevice, ServerConfig, ServerSettings, UpdateStatus, Updates, WindowFrame } from "../api";
+import type { Backend, LocalHost, LocalHostStatus, PopoutFrames, SavedDevice, ServerConfig, ServerSettings, UpdateStatus, Updates, WindowFrame } from "../api";
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
 
@@ -61,12 +62,40 @@ const serverSettings: ServerSettings = {
   set: (server, fingerprint) => invoke<ServerConfig>("set_server_config", { server, fingerprint }),
 };
 
+const localHost: LocalHost = {
+  watch(cb) {
+    let active = true;
+    let changes = 0;
+    const subscription = getCurrentWebviewWindow().listen<LocalHostStatus>("local-host-changed", (event) => {
+      changes++;
+      if (active) cb(event.payload);
+    });
+    // 先订阅再读初始状态，读到旧快照时不能盖过更新的事件。
+    void subscription.then(async () => {
+      const before = changes;
+      const status = await invoke<LocalHostStatus>("local_host_status");
+      if (active && changes === before) cb(status);
+    }).catch(() => {
+      if (active && changes === 0) {
+        cb({ state: "offline", code: null, pairingAvailable: false, pairingLocked: false, controllers: [] });
+      }
+    });
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten(), () => {});
+    };
+  },
+  pairingCode: () => invoke<string | null>("local_host_pairing_code"),
+  action: (action) => invoke<void>("local_host_action", { action }),
+};
+
 class DesktopConsole extends ConsoleLink implements Backend {
   readonly kind = "desktop" as const;
   readonly frame = windowFrame();
   readonly popouts = popoutFrames;
   readonly updates = updates;
   readonly serverSettings = serverSettings;
+  readonly localHost = localHost;
 
   constructor() {
     super(() => invoke<string>("console_url"));

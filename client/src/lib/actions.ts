@@ -24,6 +24,13 @@ export interface OpenOptions {
  */
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
   const st = store.get();
+  if (st.localHost?.code === code) {
+    if (!st.draft?.busy) {
+      store.newTab();
+      store.patchDraft({ digits: code.split(""), pairing: "", error: { kind: "ownControlCode" } });
+    }
+    return;
+  }
   const dup = st.sessions.find((s) => s.code === code);
   if (dup) {
     if (st.view === "new") store.closeDraft();

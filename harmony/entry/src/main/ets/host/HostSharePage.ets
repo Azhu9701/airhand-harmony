@@ -1,7 +1,5 @@
-import { RelayConfig } from '../pages/RelayConfig';
-import { HostShare, HostShareStatus, idleHostShareStatus } from './HostShare';
+import { ConnectedController, HostShareStatus, idleHostShareStatus } from './HostShare';
 
-const BG: string = '#141918';
 const PANEL: string = '#1C2421';
 const FIELD: string = '#242E29';
 const BORDER: string = '#35443E';
@@ -11,115 +9,93 @@ const ACCENT: string = '#88EDBD';
 const ACCENT_INK: string = '#0C261A';
 const ERROR: string = '#FFAD97';
 
-interface ShareCodeOptions {
-  label: string;
-  code: string;
-}
-
 @Component
-export struct HostSharePage {
-  @Prop relay: RelayConfig = { server: '', fingerprint: '' };
-  onBack: () => void = () => {};
-  @State private status: HostShareStatus = idleHostShareStatus();
-  private share: HostShare | undefined = undefined;
-
-  aboutToAppear(): void {
-    this.share = new HostShare((status: HostShareStatus): void => {
-      if (this.share) {
-        this.status = status;
-      }
-    }, this.getUIContext().getHostContext()?.filesDir ?? '');
-  }
-
-  aboutToDisappear(): void {
-    const share = this.share;
-    this.share = undefined;
-    share?.stop();
-  }
-
-  private stateText(): string {
-    switch (this.status.phase) {
-      case 'authorizing': return '请在系统窗口选择手机屏幕并确认共享';
-      case 'connecting': return '屏幕已授权，正在连接中继';
-      case 'sharing': return this.status.controllers.length === 0 ? '正在等待电脑连接' : '正在共享屏幕 · 仅观看';
-      default: return '在电脑上的 Airhand 输入此页显示的控制码和配对码。';
-    }
-  }
-
-  private toggleSharing(): void {
-    if (this.status.phase === 'idle') {
-      this.share?.start(this.relay);
-    } else {
-      this.share?.stop();
-    }
-  }
+export struct HostSharePanel {
+  @Prop status: HostShareStatus = idleHostShareStatus();
+  @Prop prompt: boolean = false;
+  onAccept: (id: string) => void = () => {};
+  onDecline: (id: string) => void = () => {};
+  onStop: () => void = () => {};
+  onRotateCode: () => void = () => {};
+  onRetry: () => void = () => {};
+  @State private pairingVisible: boolean = false;
 
   @Builder
-  private ShareCode($$: ShareCodeOptions) {
+  private Identity() {
     Column({ space: 6 }) {
-      Text($$.label).fontSize(13).fontColor(MUTED);
-      Text($$.code || '—').fontSize(26).fontWeight(FontWeight.Medium).fontColor(INK)
-        .fontFamily('monospace').maxLines(1).minFontSize(19);
-    }.layoutWeight(1).height(84).justifyContent(FlexAlign.Center).backgroundColor(BG).borderRadius(10);
+      Row({ space: 10 }) {
+        Column({ space: 4 }) {
+          Text('本机控制码').fontSize(13).fontColor(MUTED).width('100%');
+          Text(this.status.code || (this.status.phase === 'connecting' ? '正在获取…' : '—'))
+            .fontSize(this.status.code ? 26 : 16).fontWeight(FontWeight.Medium).fontColor(INK)
+            .fontFamily(this.status.code ? 'monospace' : '').maxLines(1).width('100%')
+            .id('airhand_local_code');
+        }.layoutWeight(1);
+        if (this.status.phase === 'ready') {
+          Button(this.pairingVisible ? '收起配对码' : '查看配对码', { type: ButtonType.Normal })
+            .id('airhand_show_pairing').height(44).padding({ left: 12, right: 12 }).borderRadius(9)
+            .fontColor(INK).backgroundColor(FIELD).onClick(() => { this.pairingVisible = !this.pairingVisible; });
+        } else if (this.status.phase === 'offline') {
+          Button('重试', { type: ButtonType.Normal }).height(44).borderRadius(9)
+            .fontColor(INK).backgroundColor(FIELD).onClick(() => this.onRetry());
+        }
+      }.width('100%');
+      if (this.pairingVisible && this.status.phase === 'ready') {
+        Row({ space: 8 }) {
+          Text(this.status.pairingLocked ? '配对已暂停' : (this.status.pairingCode || '—'))
+            .fontColor(INK).fontSize(22).fontFamily('monospace').layoutWeight(1).id('airhand_local_pairing');
+          Button('更换配对码', { type: ButtonType.Normal }).height(44).padding({ left: 12, right: 12 })
+            .borderRadius(9).backgroundColor(FIELD).fontColor(INK).onClick(() => this.onRotateCode());
+        }.width('100%');
+        Text('首次连接时，把控制码和配对码提供给对方。').fontSize(13).fontColor(MUTED).width('100%');
+      }
+      if (this.status.message) {
+        Text(this.status.message).fontSize(13).fontColor(MUTED).width('100%');
+      }
+    }.width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 }).borderRadius(14)
+      .backgroundColor(PANEL).border({ width: 1, color: BORDER });
   }
 
   @Builder
-  private ConnectedMac() {
-    Column({ space: 10 }) {
-      if (this.status.controllers.length === 1) {
-        Text(this.status.controllers[0].name || '已连接的电脑').fontColor(INK).fontSize(18).fontWeight(FontWeight.Medium)
-          .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
-        if (this.status.controllers[0].safety) {
-          Text(`安全校验码 ${this.status.controllers[0].safety}`).fontColor(MUTED).fontSize(13).width('100%');
-        }
+  private Prompt() {
+    Column({ space: 8 }) {
+      if (this.status.phase === 'ready' && this.status.request) {
+        ForEach([this.status.request], (request: ConnectedController) => {
+          Column({ space: 8 }) {
+            Text(`${request.name || '另一台设备'} 请求查看本机屏幕`)
+              .id('airhand_share_request').fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK)
+              .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
+            if (request.safety) {
+              Text(`安全校验码 ${request.safety}`).fontColor(MUTED).fontSize(13).width('100%');
+            }
+            Row({ space: 8 }) {
+              Button('拒绝', { type: ButtonType.Normal }).id('airhand_share_decline').layoutWeight(1).height(44)
+                .borderRadius(9).backgroundColor(FIELD).fontColor(INK)
+                .onClick(() => this.onDecline(request.id));
+              Button('共享屏幕', { type: ButtonType.Normal }).id('airhand_share_accept').layoutWeight(1).height(44)
+                .borderRadius(9).backgroundColor(ACCENT).fontColor(ACCENT_INK)
+                .onClick(() => this.onAccept(request.id));
+            }.width('100%');
+          }.width('100%');
+        }, (request: ConnectedController) => request.id);
       } else {
-        Text(`已连接 ${this.status.controllers.length} 台电脑`).fontColor(INK).fontSize(16).width('100%');
+        Row({ space: 10 }) {
+          Text(this.status.phase === 'sharing' ? `正在向 ${this.status.viewer?.name || '对方'} 共享屏幕 · 仅观看` :
+            '请在系统窗口确认共享屏幕').fontColor(INK).fontSize(15).fontWeight(FontWeight.Medium)
+            .layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
+          Button(this.status.phase === 'sharing' ? '停止共享' : '取消共享', { type: ButtonType.Normal })
+            .id('airhand_share_start_stop').height(44).padding({ left: 12, right: 12 }).borderRadius(9)
+            .backgroundColor(FIELD).fontColor(ERROR).onClick(() => this.onStop());
+        }.width('100%');
       }
-    }.width('100%').padding(16).borderRadius(14).backgroundColor(PANEL);
+    }.width('100%').padding(12).borderRadius(14).backgroundColor(PANEL).border({ width: 1, color: BORDER });
   }
 
   build() {
-    Column() {
-      Row({ space: 12 }) {
-        Button('返回', { type: ButtonType.Normal }).height(44).borderRadius(10).fontColor(INK)
-          .backgroundColor(FIELD).onClick(() => this.onBack());
-        Text('共享手机屏幕').fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1);
-      }.width('100%').height(54).padding({ left: 16, right: 16 });
-      Scroll() {
-        Column({ space: 14 }) {
-          Column({ space: 12 }) {
-            Text(this.stateText()).width('100%').fontSize(16).fontColor(INK).fontWeight(FontWeight.Medium);
-            if (this.status.phase === 'sharing' && this.status.controllers.length === 0) {
-              Row({ space: 10 }) {
-                this.ShareCode({ label: '控制码', code: this.status.code });
-                this.ShareCode({ label: '配对码', code: this.status.pairingCode });
-              }.width('100%');
-              if (this.status.pairingLocked) {
-                Text('输错次数过多，配对已暂停。').fontColor(ERROR).fontSize(13).width('100%');
-              }
-              Button('更换配对码', { type: ButtonType.Normal }).width('100%').height(44).borderRadius(10)
-                .backgroundColor(FIELD).fontColor(INK).onClick(() => this.share?.refreshPairingCode());
-            } else if (this.status.phase === 'idle') {
-              Text('电脑连接后可观看手机屏幕。你可以随时在本机停止共享。')
-                .fontSize(14).fontColor(MUTED).width('100%').lineHeight(21);
-            }
-          }.width('100%').padding(16).borderRadius(14).backgroundColor(PANEL)
-            .border({ width: 1, color: BORDER });
-          if (this.status.controllers.length > 0) {
-            this.ConnectedMac();
-          }
-          if (this.status.message) {
-            Text(this.status.message).fontColor(ERROR).fontSize(14).width('100%').lineHeight(21);
-          }
-        }.width('100%').constraintSize({ maxWidth: 520 }).padding({ top: 12, bottom: 18, left: 16, right: 16 });
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto);
-      Column() {
-        Button(this.status.phase === 'idle' ? '开始共享' : this.status.phase === 'sharing' ? '停止共享' : '取消共享',
-          { type: ButtonType.Normal }).id('airhand_share_start_stop').width('100%').height(50).borderRadius(12)
-          .backgroundColor(this.status.phase === 'idle' ? ACCENT : FIELD)
-          .fontColor(this.status.phase === 'idle' ? ACCENT_INK : ERROR).fontSize(16).fontWeight(FontWeight.Medium)
-          .onClick(() => this.toggleSharing());
-      }.width('100%').constraintSize({ maxWidth: 520 }).padding({ top: 4, bottom: 12, left: 16, right: 16 });
-    }.width('100%').height('100%').backgroundColor(BG);
+    if (this.prompt) {
+      this.Prompt();
+    } else {
+      this.Identity();
+    }
   }
 }

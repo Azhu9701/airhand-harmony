@@ -1,12 +1,13 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { pasteboard } from '@kit.BasicServicesKit';
+import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { KeyCode } from '@kit.InputKit';
 import { KeyboardAvoidMode as IMEAvoidMode, LengthMetrics, window } from '@kit.ArkUI';
 import airhand from 'libairhand.so';
 import { FoldCrease, setAirhandSessionLive } from '../entryability/EntryAbility';
-import { HostSharePage } from '../host/HostSharePage';
+import { HostShare, HostShareStatus, idleHostShareStatus } from '../host/HostShare';
+import { HostSharePanel } from '../host/HostSharePage';
 import { ActionIcon } from './ActionIcons';
 import { RemoteIme } from './RemoteIme';
 import { TouchFeedback } from './TouchFeedback';
@@ -149,6 +150,7 @@ interface ConnectReply {
 
 interface HostNotice {
   kind: string;
+  detail?: string;
   screen?: boolean;
   input?: boolean;
 }
@@ -231,7 +233,8 @@ struct Index {
   @State private relayProblem: string = '';
   @State private relayConfig: RelayConfig | undefined = undefined;
   @State private relaySettingsOpen: boolean = false;
-  @State private hostShareOpen: boolean = false;
+  @State private shareStatus: HostShareStatus = idleHostShareStatus();
+  private hostShare?: HostShare;
   @State private relayAddress: string = '';
   @State private relayFingerprint: string = '';
   @State private relaySettingsProblem: string = '';
@@ -356,6 +359,9 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext();
       if (context) {
+        if (deviceInfo.sdkApiVersion >= 24) {
+          this.hostShare = new HostShare((status: HostShareStatus): void => { this.shareStatus = status; }, context.filesDir);
+        }
         this.store = preferences.getPreferencesSync(context, { name: 'airhand_controller' });
         const selection = readRelaySelection(this.readSetting(RELAY_SELECTION_KEY));
         if (selection) {
@@ -383,6 +389,8 @@ struct Index {
 
   onPageShow(): void {
     this.visible = true;
+    this.hostShare?.setForeground(true);
+    this.listenForShareRequests();
     this.syncAudio();
     if (this.handle !== 0 || this.pendingRelay) {
       this.startPolling();
@@ -394,6 +402,7 @@ struct Index {
 
   onPageHide(): void {
     this.visible = false;
+    this.hostShare?.setForeground(false);
     this.syncAudio();
     this.closeKeyboard();
     this.cancelDictation();
@@ -403,10 +412,6 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.hostShareOpen) {
-      this.hostShareOpen = false;
-      return true;
-    }
     if (this.relaySettingsOpen) {
       if (this.relayConfig || this.checkingRelay) {
         this.closeRelaySettings();
@@ -442,6 +447,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.hostShare?.stop();
+    this.hostShare = undefined;
     this.closeSession();
     this.stopPolling();
     this.stopRelayCheck();
@@ -708,6 +715,13 @@ struct Index {
     this.legacyRelayScope = selection.legacyScope;
     this.knownHosts.clear();
     this.loadDevices();
+    this.listenForShareRequests();
+  }
+
+  private listenForShareRequests(): void {
+    if (this.relayConfig) {
+      this.hostShare?.listen(this.relayConfig);
+    }
   }
 
   private openRelaySettings(): void {
@@ -874,6 +888,7 @@ struct Index {
     this.onCodeChanged('');
     this.manageDevices = false;
     this.forgetCode = '';
+    this.hostShare?.stop();
     this.stopController();
     this.handle = pending.handle;
     this.activateRelay(pending.selection, pending.scope);
@@ -970,6 +985,11 @@ struct Index {
   private async connect(reconnecting: boolean = false): Promise<void> {
     const code = reconnecting ? this.activeCode : this.code;
     if (this.relay !== 'connected' || code.length !== 6 || this.handle === 0) {
+      return;
+    }
+    if (code === this.shareStatus.code) {
+      this.problem = '这是本机控制码。请输入要连接的设备的控制码。';
+      this.codePageOpen = !this.hasDeviceColumns();
       return;
     }
     this.clearRetry();
@@ -1374,7 +1394,10 @@ struct Index {
 
   private updateNotice(notice?: HostNotice): void {
     switch (notice?.kind) {
-      case 'captureFailed': this.captureNotice = '电脑无法采集当前画面'; break;
+      case 'captureFailed':
+        this.captureNotice = notice.detail === 'Waiting for screen sharing confirmation on the HarmonyOS device' ?
+          '等待对方在鸿蒙设备上确认共享屏幕' : '对方设备无法采集当前画面';
+        break;
       case 'captureRecovered': this.captureNotice = ''; break;
       case 'audioFailed': this.soundNotice = '电脑暂时无法共享声音'; break;
       case 'audioRecovered': this.soundNotice = ''; break;
@@ -2283,7 +2306,7 @@ struct Index {
   private DeviceList() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Text('已配对电脑').fontColor(INK).fontSize(28).fontWeight(FontWeight.Bold).layoutWeight(1);
+        Text('已配对设备').fontColor(INK).fontSize(28).fontWeight(FontWeight.Bold).layoutWeight(1);
         if (this.devices.length > 0) {
           Button({ type: ButtonType.Normal }) {
             this.IconLabel({ icon: this.manageDevices ? ActionIcon.Check : ActionIcon.Manage,
@@ -2296,7 +2319,7 @@ struct Index {
       if (this.devices.length === 0) {
         Column({ space: 12 }) {
           this.Icon({ icon: ActionIcon.Monitor, tint: ACCENT, size: 24 });
-          Text('暂无已配对电脑').fontSize(16).fontColor(MUTED);
+          Text('暂无已配对设备').fontSize(16).fontColor(MUTED);
         }.width('100%').padding(24).backgroundColor(PANEL).border({ width: 1, color: BORDER }).borderRadius(16);
       }
       ForEach(this.devices, (device: SavedDevice, index: number) => {
@@ -2337,7 +2360,7 @@ struct Index {
     Column({ space: 12 }) {
       if (inline) {
         Row({ space: 8 }) {
-          Text('连接电脑').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1);
+          Text('连接设备').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1);
           Button({ type: ButtonType.Normal }) {
             this.Icon({ icon: ActionIcon.ExpandPage, tint: INK });
           }.width(44).height(44).padding(0).borderRadius(8).backgroundColor(FIELD)
@@ -2351,7 +2374,7 @@ struct Index {
       this.CodeInput();
       if (this.pairingFor && this.pairingFor === this.code) {
         Text('配对码').fontSize(14).fontColor(INK).width('100%');
-        TextInput({ placeholder: '电脑上显示的六位配对码', text: this.pairing, controller: this.pairingController })
+        TextInput({ placeholder: '对方设备显示的六位配对码', text: this.pairing, controller: this.pairingController })
           .accessibilityText('六位配对码').type(InputType.NUMBER_PASSWORD).maxLength(6).fontSize(18)
           .fontColor(INK).placeholderColor(MUTED).enterKeyType(EnterKeyType.Go)
           .backgroundColor(FIELD).borderRadius(10).height(48).width('100%').enabled(this.phase === 'idle')
@@ -2362,29 +2385,29 @@ struct Index {
         Text(this.problem).fontColor(ERROR).fontSize(14).width('100%');
       }
       if (this.changedHostCode && this.changedHostCode === this.code) {
-        Button(this.confirmIdentity ? '确认移除旧的电脑身份' : '更换已保存的电脑身份', { type: ButtonType.Normal })
+        Button(this.confirmIdentity ? '确认移除旧的设备身份' : '更换已保存的设备身份', { type: ButtonType.Normal })
           .width('100%').height(44).borderRadius(10).backgroundColor(FIELD).fontColor(ERROR)
           .onClick(() => this.replaceIdentity());
       }
       if (this.phase === 'idle' || this.phase === 'live') {
         Row({ space: 8 }) {
-          Checkbox({ name: '记住这台电脑' }).select(this.rememberDevice).selectedColor(ACCENT)
+          Checkbox({ name: '记住这台设备' }).select(this.rememberDevice).selectedColor(ACCENT)
             .shape(CheckBoxShape.ROUNDED_SQUARE).mark({ strokeColor: ACCENT_INK, size: 13, strokeWidth: 2 })
             .width(22).height(22).margin({ left: 11, right: 11 })
-            .responseRegion({ x: -11, y: -11, width: 44, height: 44 }).accessibilityText('记住这台电脑')
+            .responseRegion({ x: -11, y: -11, width: 44, height: 44 }).accessibilityText('记住这台设备')
             .onChange((checked: boolean) => { this.rememberDevice = checked; });
-          Text('记住这台电脑').fontColor(MUTED).fontSize(14).layoutWeight(1).height(44)
+          Text('记住这台设备').fontColor(MUTED).fontSize(14).layoutWeight(1).height(44)
             .onClick(() => { this.rememberDevice = !this.rememberDevice; });
         }.width('100%').height(44);
         Button({ type: ButtonType.Normal }) {
           this.IconLabel({ icon: ActionIcon.Connect,
-            label: this.pairingFor === this.code && this.code.length === 6 ? '配对并连接' : '连接电脑',
+            label: this.pairingFor === this.code && this.code.length === 6 ? '配对并连接' : '连接设备',
             tint: ACCENT_INK, fontSize: 16 });
         }.width('100%').height(48).borderRadius(10).backgroundColor(ACCENT).enabled(this.canConnectByCode())
-          .accessibilityText(this.pairingFor === this.code && this.code.length === 6 ? '配对并连接' : '连接电脑')
+          .accessibilityText(this.pairingFor === this.code && this.code.length === 6 ? '配对并连接' : '连接设备')
           .onClick(() => this.requestConnection(this.code));
       } else {
-        Text(this.phase === 'waiting' ? '等待电脑上线' : this.phase === 'reconnecting' ? '正在重新连接' : '正在连接电脑')
+        Text(this.phase === 'waiting' ? '等待设备上线' : this.phase === 'reconnecting' ? '正在重新连接' : '正在连接设备')
           .fontSize(14).fontColor(WAITING).width('100%');
         Button('取消连接', { type: ButtonType.Normal }).width('100%').height(44).borderRadius(10)
           .backgroundColor(FIELD).fontColor(INK).onClick(() => this.closeSession());
@@ -2462,11 +2485,10 @@ struct Index {
           if (this.relayProblem) {
             Text(this.relayProblem).fontColor(ERROR).fontSize(14).width('100%');
           }
-          if (this.phase === 'idle' && !this.codePageOpen && this.relayConfig) {
-            Button({ type: ButtonType.Normal }) {
-              this.IconLabel({ icon: ActionIcon.Monitor, label: '共享手机屏幕', tint: INK, fontSize: 15 });
-            }.id('airhand_share_phone').width('100%').height(48).backgroundColor(PANEL).borderRadius(12)
-              .accessibilityText('共享手机屏幕').onClick(() => { this.hostShareOpen = true; });
+          if (this.hostShare && this.relayConfig && !this.codePageOpen && !this.shareStatus.request &&
+            this.shareStatus.phase !== 'authorizing' && this.shareStatus.phase !== 'sharing') {
+            HostSharePanel({ status: this.shareStatus, onRotateCode: () => { this.hostShare?.refreshPairingCode(); },
+              onRetry: () => { this.listenForShareRequests(); } });
           }
           if (this.devicesOpen && this.phase === 'live' && !this.codePageOpen) {
             Button({ type: ButtonType.Normal }) {
@@ -2477,7 +2499,7 @@ struct Index {
           }
           if (this.codePageOpen || (!this.hasDeviceColumns() && this.phase !== 'idle' && this.phase !== 'live')) {
             Column({ space: 12 }) {
-              Text('连接电脑').fontSize(28).fontWeight(FontWeight.Bold).fontColor(INK).width('100%');
+              Text('连接设备').fontSize(28).fontWeight(FontWeight.Bold).fontColor(INK).width('100%');
               this.ConnectByCode(false);
             }.width('100%').constraintSize({ maxWidth: 460 });
           } else if (this.hasDeviceColumns()) {
@@ -2909,26 +2931,36 @@ struct Index {
       }.width('100%').height('100%').backgroundColor(BG)
         .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT])
         .hitTestBehavior(HitTestMode.None).accessibilityLevel('no');
-      if (this.phase === 'live') {
-        Column() {
-          this.SessionPanel();
-        }.width('100%').height('100%')
-          .visibility(this.devicesOpen || this.relaySettingsOpen ? Visibility.Hidden : Visibility.Visible)
-          .accessibilityLevel(this.sessionSheet || this.devicesOpen || this.relaySettingsOpen ? 'no-hide-descendants' : 'auto');
-      }
-      if (this.hostShareOpen && this.relayConfig) {
-        HostSharePage({ relay: this.relayConfig, onBack: () => { this.hostShareOpen = false; } });
-      } else if (this.relaySettingsOpen) {
-        this.RelaySettingsPanel();
-      } else if (this.phase !== 'live' || this.devicesOpen) {
-        Column() {
-          this.ConnectionPanel();
-        }.width('100%').height('100%').accessibilityLevel(this.sessionSheet ? 'no-hide-descendants' : 'auto');
-      }
-      if (this.sessionSheet) {
-        this.SessionOverlay();
-      }
-    }.width('100%').height('100%').backgroundColor(BG)
-      .onAreaChange((_old: Area, area: Area) => this.updateContentSize(area));
+      Column() {
+        if (this.shareStatus.request || this.shareStatus.phase === 'authorizing' || this.shareStatus.phase === 'sharing') {
+          Column() {
+            HostSharePanel({ status: this.shareStatus, prompt: true,
+              onAccept: (id: string) => { this.closeKeyboard(); this.stopCodeEditing(); this.hostShare?.accept(id); },
+              onDecline: (id: string) => { this.hostShare?.decline(id); },
+              onStop: () => { this.hostShare?.endShare(); } });
+          }.width('100%').constraintSize({ maxWidth: 920 }).padding({ top: 8, left: 16, right: 16 });
+        }
+        Stack({ alignContent: Alignment.TopStart }) {
+          if (this.phase === 'live') {
+            Column() {
+              this.SessionPanel();
+            }.width('100%').height('100%')
+              .visibility(this.devicesOpen || this.relaySettingsOpen ? Visibility.Hidden : Visibility.Visible)
+              .accessibilityLevel(this.sessionSheet || this.devicesOpen || this.relaySettingsOpen ? 'no-hide-descendants' : 'auto');
+          }
+          if (this.relaySettingsOpen) {
+            this.RelaySettingsPanel();
+          } else if (this.phase !== 'live' || this.devicesOpen) {
+            Column() {
+              this.ConnectionPanel();
+            }.width('100%').height('100%').accessibilityLevel(this.sessionSheet ? 'no-hide-descendants' : 'auto');
+          }
+          if (this.sessionSheet) {
+            this.SessionOverlay();
+          }
+        }.width('100%').layoutWeight(1)
+          .onAreaChange((_old: Area, area: Area) => this.updateContentSize(area));
+      }.width('100%').height('100%');
+    }.width('100%').height('100%').backgroundColor(BG);
   }
 }

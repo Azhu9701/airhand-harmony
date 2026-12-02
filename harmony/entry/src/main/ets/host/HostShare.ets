@@ -8,8 +8,6 @@ import { HostCredentials, HostCredentialStore, HostPairing, HostPeer, HostRegist
 
 const CREDENTIAL_SAVE_ERROR: string = '共享凭据暂时无法保存，下次可能需要重新配对。';
 
-type SharePhase = 'idle' | 'authorizing' | 'connecting' | 'sharing';
-
 interface ScreenGeometry {
   id: number;
   width: number;
@@ -36,6 +34,7 @@ interface HostConfig {
   displays: HostDisplay[];
   codecs: string[];
   input: boolean;
+  confirmScreenShare: boolean;
   identity?: string;
   reclaim?: HostRegistration;
   pairing?: HostPairing;
@@ -45,7 +44,10 @@ interface CaptureEvent {
   type: string;
 }
 
-interface ConnectedController {
+type SharePhase = 'connecting' | 'ready' | 'authorizing' | 'sharing' | 'offline';
+
+export interface ConnectedController {
+  id: string;
   name: string;
   safety: string;
 }
@@ -71,20 +73,25 @@ export interface HostShareStatus {
   code: string;
   pairingCode: string;
   pairingLocked: boolean;
-  controllers: ConnectedController[];
+  request?: ConnectedController;
+  viewer?: ConnectedController;
   message: string;
 }
 
 export function idleHostShareStatus(): HostShareStatus {
-  return { phase: 'idle', code: '', pairingCode: '', pairingLocked: false, controllers: [], message: '' };
+  return { phase: 'offline', code: '', pairingCode: '', pairingLocked: false, message: '' };
 }
 
 export class HostShare {
   private status: HostShareStatus = idleHostShareStatus();
+  private controllers: ConnectedController[] = [];
+  private dismissed: Set<string> = new Set<string>();
+  private viewerId: string = '';
   private host: number = 0;
   private capture: number = 0;
   private timer: number = -1;
   private deadline: number = 0;
+  private foreground: boolean = true;
   private screen: ScreenGeometry | undefined = undefined;
   private lastLockCheck: number = 0;
   private checkingLock: boolean = false;
@@ -98,29 +105,79 @@ export class HostShare {
     this.filesDir = filesDir;
   }
 
-  start(relay: RelayConfig): void {
-    if (this.status.phase !== 'idle') {
-      return;
+  setForeground(foreground: boolean): void {
+    this.foreground = foreground;
+    if (!foreground && !this.capture) {
+      this.stop();
     }
-    if (deviceInfo.sdkApiVersion < 24) {
-      this.status.message = '当前系统版本不支持此屏幕共享功能。';
-      this.publish();
+  }
+
+  listen(relay: RelayConfig): void {
+    if (this.host || !this.foreground || deviceInfo.sdkApiVersion < 24) {
       return;
     }
     this.status = idleHostShareStatus();
+    try {
+      const bundle = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      this.credentialStore = new HostCredentialStore(this.filesDir, relay);
+      this.credentials = this.credentialStore.load();
+      const config: HostConfig = { server: relay.server, fingerprint: relay.fingerprint, name: 'Airhand 鸿蒙手机',
+        os: 'HarmonyOS', version: bundle.versionName, displays: this.displays(this.getScreen()), codecs: ['h264'],
+        input: false, confirmScreenShare: true, identity: this.credentials.identity,
+        reclaim: this.credentials.reclaim, pairing: this.credentials.pairing };
+      this.host = airhand.hostStart(JSON.stringify(config));
+      if (this.host <= 0) {
+        throw new Error('could not register host');
+      }
+      this.status.phase = 'connecting';
+      this.timer = setInterval(() => this.poll(), 60);
+      this.publish();
+    } catch {
+      this.stop('无法获取本机控制码，请重试。');
+    }
+  }
+
+  accept(id: string): void {
+    if (!this.foreground || this.status.phase !== 'ready' || this.status.request?.id !== id) {
+      return;
+    }
+    this.viewerId = id;
+    this.status.message = '';
     try {
       this.screen = this.getScreen();
       this.capture = airhand.hostCaptureStart(this.screen.width, this.screen.height);
       if (this.capture <= 0) {
         throw new Error('capture unavailable');
       }
+      this.status.phase = 'authorizing';
+      this.deadline = Date.now() + 45000;
+      this.publish();
     } catch {
-      this.stop('无法启动系统屏幕共享。请检查是否有其他应用正在录屏。');
+      this.endShare('无法启动屏幕共享，请检查是否有应用正在录屏。');
+    }
+  }
+
+  decline(id: string): void {
+    if (this.status.phase !== 'ready' || this.status.request?.id !== id) {
       return;
     }
-    this.status.phase = 'authorizing';
-    this.deadline = Date.now() + 45000;
-    this.timer = setInterval(() => this.poll(relay), 40);
+    this.dismiss(id);
+    this.publish();
+  }
+
+  endShare(message: string = ''): void {
+    const id = this.viewerId;
+    this.viewerId = '';
+    this.stopCapture();
+    if (id) {
+      this.dismiss(id);
+    }
+    if (!this.foreground) {
+      this.stop(message);
+      return;
+    }
+    this.status.phase = this.status.code ? 'ready' : 'connecting';
+    this.status.message = message;
     this.publish();
   }
 
@@ -129,35 +186,25 @@ export class HostShare {
       clearInterval(this.timer);
       this.timer = -1;
     }
-    const capture = this.capture;
+    this.stopCapture();
     const host = this.host;
-    this.capture = 0;
     this.host = 0;
-    this.screen = undefined;
-    this.checkingLock = false;
-    this.lastLockCheck = 0;
-    try {
-      if (capture > 0) {
-        airhand.hostCaptureStop(capture);
-      }
-    } finally {
-      if (host > 0) {
-        try {
-          this.pollHostCredentials(host);
-        } finally {
-          airhand.hostStop(host);
-        }
-      }
-      this.credentialStore = undefined;
-      this.credentials = {};
-      this.status = idleHostShareStatus();
-      this.status.message = message;
-      this.publish();
+    this.viewerId = '';
+    this.controllers = [];
+    this.dismissed.clear();
+    if (host > 0) {
+      this.pollHostCredentials(host);
+      airhand.hostStop(host);
     }
+    this.credentialStore = undefined;
+    this.credentials = {};
+    this.status = idleHostShareStatus();
+    this.status.message = message;
+    this.publish();
   }
 
   refreshPairingCode(): void {
-    if (this.host === 0) {
+    if (!this.host || this.status.phase !== 'ready') {
       return;
     }
     try {
@@ -168,6 +215,30 @@ export class HostShare {
     }
   }
 
+  private stopCapture(): void {
+    const capture = this.capture;
+    this.capture = 0;
+    this.screen = undefined;
+    this.checkingLock = false;
+    this.lastLockCheck = 0;
+    if (capture > 0) {
+      airhand.hostCaptureStop(capture);
+    }
+  }
+
+  private dismiss(id: string): void {
+    this.dismissed.add(id);
+    try {
+      this.decide(id, false);
+    } catch {
+      // The viewer may have already disconnected.
+    }
+  }
+
+  private decide(id: string, allow: boolean): void {
+    airhand.hostCall(this.host, JSON.stringify({ op: 'screenShareDecision', sessionId: id, allow: allow }));
+  }
+
   private getScreen(): ScreenGeometry {
     const screen = display.getDefaultDisplaySync();
     if (screen.width <= 0 || screen.height <= 0) {
@@ -176,40 +247,18 @@ export class HostShare {
     return { id: screen.id, width: screen.width, height: screen.height, rotation: screen.rotation };
   }
 
-  private sameScreen(): boolean {
-    const old = this.screen;
-    if (!old) {
-      return false;
-    }
+  private displays(screen: ScreenGeometry): HostDisplay[] {
+    return [{ index: 0, name: '手机屏幕', x: 0, y: 0, width: screen.width, height: screen.height, primary: true }];
+  }
+
+  private sameScreen(old: ScreenGeometry): boolean {
     const current = this.getScreen();
     return current.id === old.id && current.width === old.width && current.height === old.height &&
       current.rotation === old.rotation;
   }
 
-  private poll(relay: RelayConfig): void {
+  private poll(): void {
     try {
-      if (!this.sameScreen()) {
-        this.stop('屏幕方向或尺寸已变化，请重新开始共享。');
-        return;
-      }
-      for (let i = 0; i < 8 && this.capture; i++) {
-        const raw = airhand.hostCapturePoll(this.capture);
-        if (!raw) {
-          break;
-        }
-        const event = JSON.parse(raw) as CaptureEvent;
-        if (event.type === 'started' && !this.host) {
-          this.register(relay);
-        } else if (event.type === 'stopped' || event.type === 'paused' || event.type === 'error') {
-          this.stop('系统已结束或暂停屏幕采集。');
-          return;
-        }
-      }
-      if (this.status.phase !== 'sharing' && Date.now() > this.deadline) {
-        this.stop(this.host ? '连接中继超时，请检查网络及中继设置。' : '等待系统确认超时，请重新开始共享。');
-        return;
-      }
-      this.checkScreenLock();
       for (let i = 0; i < 24 && this.host; i++) {
         const raw = airhand.hostPoll(this.host);
         if (!raw) {
@@ -217,31 +266,58 @@ export class HostShare {
         }
         this.handleEvent(JSON.parse(raw) as HostEvent);
       }
+      if (this.capture) {
+        this.pollCapture();
+      }
     } catch {
-      this.stop('共享中断，请重新开始。');
+      this.stop('连接或共享已中断，请重试。');
     }
   }
 
-  private register(relay: RelayConfig): void {
+  private pollCapture(): void {
     const screen = this.screen;
-    if (!screen) {
-      throw new Error('no screen');
+    if (!screen || !this.sameScreen(screen)) {
+      this.endShare('屏幕方向或尺寸已变化，共享已停止。');
+      return;
     }
-    const screenInfo: HostDisplay = { index: 0, name: '手机屏幕', x: 0, y: 0,
-      width: screen.width, height: screen.height, primary: true };
-    const bundle = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-    this.credentialStore = new HostCredentialStore(this.filesDir, relay);
-    this.credentials = this.credentialStore.load();
-    const config: HostConfig = { server: relay.server, fingerprint: relay.fingerprint, name: 'Airhand 鸿蒙手机',
-      os: 'HarmonyOS', version: bundle.versionName, displays: [screenInfo], codecs: ['h264'], input: false,
-      identity: this.credentials.identity, reclaim: this.credentials.reclaim, pairing: this.credentials.pairing };
-    this.host = airhand.hostStart(JSON.stringify(config));
-    if (this.host <= 0) {
-      throw new Error('could not register host');
+    this.checkScreenLock();
+    for (let i = 0; i < 8; i++) {
+      const raw = airhand.hostCapturePoll(this.capture);
+      if (!raw) {
+        break;
+      }
+      const event = JSON.parse(raw) as CaptureEvent;
+      if (event.type === 'stopped' || event.type === 'paused' || event.type === 'error') {
+        this.endShare('系统已结束或暂停屏幕共享。');
+        return;
+      }
+      if (event.type === 'started' && this.status.phase === 'authorizing') {
+        this.completeAuthorization(screen);
+        if (!this.capture) {
+          return;
+        }
+      }
     }
-    airhand.hostCaptureBind(this.capture, this.host);
-    this.status.phase = 'connecting';
-    this.deadline = Date.now() + 15000;
+    if (this.status.phase === 'authorizing' && Date.now() > this.deadline) {
+      this.endShare('未在系统窗口确认，共享请求已结束。');
+    }
+  }
+
+  private completeAuthorization(screen: ScreenGeometry): void {
+    airhand.hostCall(this.host, JSON.stringify({ op: 'displays', displays: this.displays(screen) }));
+    try {
+      this.decide(this.viewerId, true);
+    } catch {
+      this.endShare('对方已取消连接。');
+      return;
+    }
+    try {
+      airhand.hostCaptureBind(this.capture, this.host);
+    } catch {
+      this.endShare('无法发送共享画面，请对方重新连接。');
+      return;
+    }
+    this.status.phase = 'sharing';
     this.publish();
   }
 
@@ -250,14 +326,30 @@ export class HostShare {
     if (event.type === 'registered' && event.code !== undefined && Number.isInteger(event.code) &&
       event.code >= 0 && event.code <= 999999) {
       this.status.code = String(event.code).padStart(6, '0');
-      this.status.phase = 'sharing';
+      if (!this.capture) {
+        if (this.status.phase === 'connecting' && this.status.message !== CREDENTIAL_SAVE_ERROR) {
+          this.status.message = '';
+        }
+        this.status.phase = 'ready';
+      }
     } else if (event.type === 'pairing' && event.state) {
       this.status.pairingCode = event.state.code ?? '';
       this.status.pairingLocked = event.state.locked === true;
     } else if (event.type === 'controllers') {
-      this.status.controllers = event.list ?? [];
+      this.controllers = event.list ?? [];
+      for (const id of this.dismissed) {
+        if (!this.controllers.some((controller: ConnectedController) => controller.id === id)) {
+          this.dismissed.delete(id);
+        }
+      }
+      if (this.viewerId && !this.controllers.some((controller: ConnectedController) => controller.id === this.viewerId)) {
+        this.endShare('对方已断开连接。');
+        return;
+      }
     } else if (event.type === 'released' || (event.type === 'server' && event.state?.state === 'disconnected')) {
-      this.stop('已与中继断开，请重新开始共享。');
+      this.controllers = [];
+      this.status.code = '';
+      this.endShare('中继已断开，正在重新连接。');
       return;
     } else if (event.type !== 'identity') {
       return;
@@ -314,7 +406,7 @@ export class HostShare {
     this.checkingLock = true;
     screenLock.isScreenLocked().then((locked: boolean): void => {
       if (this.capture === capture && locked) {
-        this.stop('手机已锁屏，共享已停止。');
+        this.endShare('手机已锁屏，共享已停止。');
       }
     }).catch((): void => {
       // Native capture still observes the system privacy and capture states.
@@ -326,7 +418,12 @@ export class HostShare {
   }
 
   private publish(): void {
+    const request = this.status.phase === 'ready' ?
+      this.controllers.find((controller: ConnectedController) => !this.dismissed.has(controller.id)) : undefined;
+    const viewer = this.controllers.find((controller: ConnectedController) => controller.id === this.viewerId);
+    this.status.request = request;
+    this.status.viewer = viewer;
     this.onStatus({ phase: this.status.phase, code: this.status.code, pairingCode: this.status.pairingCode,
-      pairingLocked: this.status.pairingLocked, controllers: this.status.controllers, message: this.status.message });
+      pairingLocked: this.status.pairingLocked, request: request, viewer: viewer, message: this.status.message });
   }
 }

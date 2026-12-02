@@ -2,7 +2,7 @@
 // "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标、滚屏方式是这台电脑自己显示的偏好，
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
-import type { AppInfo, Codec, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
+import type { AppInfo, Codec, LocalHostStatus, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
 import { fmtCode } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
@@ -46,6 +46,7 @@ interface State {
   devicesSaved: boolean;
   confirm: Confirm;
   server: ServerState;
+  localHost: LocalHostStatus | null;
   /**
    * 最近一次连不上服务器的原因。断开后会自动重试（状态在 disconnected 和 connecting 之间来回），
    * 重试期间也保留它，界面就不会一会儿显示错误、一会儿又消失；连上后清除
@@ -132,6 +133,7 @@ let state: State = {
   devicesSaved: false,
   confirm: null,
   server: { state: "connecting" },
+  localHost: null,
   serverProblem: null,
   switchingServer: false,
   app: null,
@@ -215,6 +217,7 @@ export const store = {
   },
   setApp: (app: AppInfo) => set({ app }),
   setUpdate: (update: UpdateStatus) => set({ update }),
+  setLocalHost: (localHost: LocalHostStatus) => set({ localHost }),
   setDecoders: (decoders: Codec[]) => set({ decoders }),
   setView: (view: View) => {
     if (view === "new" && !state.draft) return store.newTab();

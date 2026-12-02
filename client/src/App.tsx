@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectView } from "./components/ConnectView";
 import { GridView } from "./components/GridView";
+import { LocalConnectionNotice } from "./components/LocalHostPanel";
 import { Popouts } from "./components/PopoutView";
 import { SessionView } from "./components/SessionView";
 import { TitleBar } from "./components/TitleBar";
@@ -65,6 +66,7 @@ function Console() {
     void loadDevices();
     void supportedDecoders().then(store.setDecoders);
     const unStatus = api.onServerStatus(store.setServer);
+    const unLocalHost = api.localHost?.watch(store.setLocalHost);
     const unOnline = api.onHostOnline(store.hostOnline);
     // 关闭窗口（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯）：有会话时先确认
     const unClose = api.frame?.onCloseRequested(allowClose);
@@ -97,6 +99,7 @@ function Console() {
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
       unStatus();
+      unLocalHost?.();
       unOnline();
       unLang();
       unUpdate?.();
@@ -121,6 +124,7 @@ function Console() {
   return (
     <div className={`app ${immersive ? "immersive" : ""}`}>
       {!immersive && <TitleBar />}
+      {(active || (view === "grid" && sessions.length > 0)) && <LocalConnectionNotice />}
       <main className="main">
         {view === "grid" && sessions.length > 0 ? (
           <GridView />

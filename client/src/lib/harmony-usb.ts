@@ -30,7 +30,7 @@ type DebugTransport = "usb" | "wireless";
 
 export function useHarmonyDebug(session: RemoteSession, onError: () => void) {
   const sid = api.kind === "desktop" && session.state === "live" && session.hostOs === "HarmonyOS"
-    && session.displays.length === 1 ? session.sid : null;
+    && session.displays.length === 1 && session.stats.width > 0 && session.stats.height > 0 ? session.sid : null;
   const [debugSession, setDebugSession] = useState<{ sid: number; transport: DebugTransport } | null>(null);
   const [enabledSid, setEnabledSid] = useState<number | null>(null);
   const transport = debugSession?.sid === sid ? debugSession.transport : null;

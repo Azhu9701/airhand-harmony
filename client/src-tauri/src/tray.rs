@@ -166,7 +166,7 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         None => {
             host_items(app, &menu, st)?;
             menu.append(&PredefinedMenuItem::separator(app)?)?;
-            menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
+            menu.append(&item(app, "console", tr!("打开 Airhand", "Open Airhand"))?)?;
             #[cfg(windows)]
             if let Some(on) = st.user_autostart {
                 menu.append(&CheckMenuItem::with_id(
@@ -266,7 +266,7 @@ fn service_items(
         )?)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
+    menu.append(&item(app, "console", tr!("打开 Airhand", "Open Airhand"))?)?;
     menu.append(&CheckMenuItem::with_id(
         app,
         "autostart",

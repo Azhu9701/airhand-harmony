@@ -30,6 +30,7 @@ mod ephemeral;
 mod fullscreen;
 mod harmony_usb;
 pub mod host;
+mod local_host;
 #[cfg(target_os = "macos")]
 mod login_item;
 mod pointer;
@@ -926,6 +927,9 @@ pub fn run() {
             harmony_usb::harmony_debug_gesture,
             set_language,
             clipboard_text,
+            local_host::local_host_status,
+            local_host::local_host_pairing_code,
+            local_host::local_host_action,
             set_fullscreen,
             window_fullscreen,
             warp_pointer,
@@ -998,6 +1002,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut lang = None;
                 let mut update = None;
+                let mut local_host = None;
                 loop {
                     let st = rx.borrow_and_update().clone();
                     tray::refresh(&handle, &st);
@@ -1008,6 +1013,7 @@ pub fn run() {
                         }
                         let _ = handle.emit_to(CONSOLE, "lang-changed", cur);
                     }
+                    local_host::emit_change(&handle, &st, &mut local_host);
                     if update.as_ref() != Some(&st.update) {
                         let _ = handle.emit_to(CONSOLE, "update-changed", &st.update);
                         update = Some(st.update);

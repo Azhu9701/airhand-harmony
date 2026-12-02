@@ -404,6 +404,8 @@ export class RemoteSession {
       if (this.attempt.accepts(gen)) this.onEvent(ev);
     };
     this.hostPlatform = null;
+    // 画面尺寸来自本次连接收到的视频，重连时不能沿用旧尺寸。
+    this.stats = { ...this.stats, width: 0, height: 0 };
     // 光标的槽位是被控端为一个会话分配的：新的会话从头开始
     this.cursorSlots.clear();
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到

@@ -110,6 +110,7 @@ export type Problem =
   | { kind: "noClipboardText" }
   | { kind: "failed"; detail: string }
   // 只在控制台里产生（Rust 端没有）
+  | { kind: "ownControlCode" }
   /** 与控制端服务（桌面版：本程序；网页版：airhand-web）的连接断了 */
   | { kind: "consoleLost" }
   /** 浏览器不允许读取剪贴板 */
@@ -440,6 +441,23 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
+/** 本机接入状态，只在桌面控制台中使用。 */
+export interface LocalHostStatus {
+  state: "offline" | "connecting" | "ready";
+  code: string | null;
+  pairingAvailable: boolean;
+  pairingLocked: boolean;
+  controllers: { id: string; name: string; safety: string | null }[];
+}
+
+export type LocalHostAction = "copyCode" | "renewPairing" | "disconnectAll";
+
+export interface LocalHost {
+  watch(cb: (status: LocalHostStatus) => void): () => void;
+  pairingCode(): Promise<string | null>;
+  action(action: LocalHostAction): Promise<void>;
+}
+
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
 export interface Backend {
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
@@ -514,6 +532,7 @@ export interface Backend {
   readonly updates?: Updates;
   /** 改中转服务器的设置（只有桌面版） */
   readonly serverSettings?: ServerSettings;
+  readonly localHost?: LocalHost;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */

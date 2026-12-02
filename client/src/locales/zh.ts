@@ -113,8 +113,28 @@ export default {
   "confirm.cancel": "取消",
 
   // 新建连接
-  "connect.title": "连接到远程电脑",
-  "connect.hint": "打开对方电脑上 Airhand 托盘图标的菜单（Windows 在右下角点右键，macOS 在屏幕顶部的菜单栏），即可看到 6 位控制码",
+  "localHost.title": "本机连接",
+  "localHost.hint": "让对方在 Airhand 输入本机控制码。首次连接还需配对码。",
+  "localHost.waiting": "等待对方连接",
+  "localHost.offline": "本机暂时离线",
+  "localHost.connecting": "正在连接中继…",
+  "localHost.connected": "正在被 {n} 台设备远控",
+  "localHost.code": "本机控制码",
+  "localHost.copyCode": "复制控制码",
+  "localHost.showPairing": "查看配对码",
+  "localHost.hidePairing": "收起配对码",
+  "localHost.loadingPairing": "正在读取配对码…",
+  "localHost.pairingUnavailable": "暂时无法读取配对码",
+  "localHost.pairingLocked": "配对已暂停，请更换配对码。",
+  "localHost.renewPairing": "更换配对码",
+  "localHost.unknownDevice": "未知设备",
+  "localHost.safety": "安全校验码 {code}",
+  "localHost.disconnect": "断开所有来访连接",
+  "localHost.actionFailed": "操作未完成，请重试。",
+  "localHost.details": "查看本机连接",
+
+  "connect.title": "连接其他设备",
+  "connect.hint": "输入对方 Airhand 首页或托盘菜单上显示的六位控制码。",
   "connect.prefer": "优先使用 {codec}",
   "connect.busy": "正在连接…",
   "connect.waitServer": "等待服务器连接…",
@@ -123,7 +143,7 @@ export default {
   "connect.quality": "画质",
   "connect.clear": "清空",
   "connect.pairing": "配对码",
-  "connect.pairingHint": "对方显示的 6 位配对码（电脑在托盘菜单里，手机在 Airhand 的“共享本机”页）。配对之后对方记住本机，下次不用再输",
+  "connect.pairingHint": "请在对方的 Airhand 首页点「查看配对码」，或在电脑的托盘菜单查找。配对后对方会记住本机。",
   "connect.customQuality": "自定义画质",
 
   // 我的设备（新建连接页）
@@ -360,6 +380,7 @@ export default {
   // 被控端发来的提示（类型，见 Rust 的 proto Notice）
   "notice.noDisplays": "对方电脑没有可采集的显示器",
   "notice.wayland": "对方电脑是 Wayland 桌面：目前只能采集和操作 X11（XWayland）程序。请在对方电脑的登录界面改用 X11（Xorg）会话",
+  "notice.waitingForHarmonyShare": "等待对方在鸿蒙设备上确认共享屏幕",
   "notice.captureFailed": "对方电脑的屏幕采集失败，正在重试：{detail}",
   "notice.audioFailed": "对方电脑无法采集声音，正在重试：{detail}",
   // 对方是 Mac 且缺少系统权限（两项都已授予时控制台直接撤下提示，不会显示）
@@ -414,6 +435,7 @@ export default {
   "problem.hostBusy": "对方当前会话数已满",
   "problem.serverTimeout": "服务器响应超时",
   "problem.hostOffline": "对方已离线",
+  "problem.ownControlCode": "这是本机控制码，请输入对方设备的控制码。",
   // 端到端加密（见 Rust 的 airhand_proto::handshake）
   "problem.hostKeyChanged":
     "对方的身份和上次连接时不一样：可能是对方重装了 Airhand，也可能有人在冒充它。确认是对方重装之后，输入对方现在的配对码重新配对",

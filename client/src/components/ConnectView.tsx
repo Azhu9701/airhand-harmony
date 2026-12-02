@@ -2,7 +2,7 @@
 //
 // 输入的内容放在 store 里（Draft），切到别的标签再回来时还在。
 import { useEffect, useRef, useState } from "react";
-import type { SavedDevice } from "../lib/api";
+import { api, type SavedDevice } from "../lib/api";
 import { fmtCode, forgetDevice, openSession, renameDevice, resetDraft, restoreDevice } from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
@@ -15,6 +15,7 @@ import { store, useSession, useStore, type Draft } from "../lib/store";
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
 import { IconBolt, IconClose, IconMonitor, IconPencil, IconSearch, IconWarn } from "./Icons";
+import { LocalHostPanel } from "./LocalHostPanel";
 
 export function ConnectView() {
   const t = useT();
@@ -88,7 +89,7 @@ export function ConnectView() {
 
   return (
     <div className="newtab">
-      <div className="nt-wrap">
+      <div className={api.localHost ? "nt-wrap nt-desktop" : "nt-wrap"}>
         <section className="nt-card">
           <div className="nt-head">
             <div className="hero-icon">
@@ -230,6 +231,7 @@ export function ConnectView() {
           </button>
         </section>
 
+        {api.localHost && <LocalHostPanel localHost={api.localHost} />}
         <MyDevices onOpen={openDevice} disabled={busy || !online} />
       </div>
     </div>

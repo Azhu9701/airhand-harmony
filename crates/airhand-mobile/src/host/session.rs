@@ -10,36 +10,80 @@
 use std::sync::Arc;
 
 use airhand_link::host::{
-    Acks, Admitted, Encoded, Outbox, Platform, Request, SendError, Senders, Start, serve,
+    Acks, Admitted, Encoded, HostEvents, Outbox, Platform, Request, SendError, Senders, Start,
+    serve,
 };
 use airhand_proto::SessionLane;
-use airhand_proto::session::{HostHello, HostMsg, InputEvent, Notice};
+use airhand_proto::session::{ByeReason, HostHello, HostMsg, InputEvent, Notice, QualitySettings};
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::{Instant, sleep_until};
 use tracing::warn;
 
-use super::{Shared, audio, video};
+use super::{ScreenShareRequest, Shared, audio, video};
 use airhand_link::host::Incoming;
 
-pub async fn run(inc: Incoming, shared: Arc<Shared>) -> Result<()> {
+const SCREEN_SHARE_TIMEOUT: Duration = Duration::from_secs(60);
+const SCREEN_SHARE_WAITING: &str =
+    "Waiting for screen sharing confirmation on the HarmonyOS device";
+
+pub async fn run(mut inc: Incoming, shared: Arc<Shared>) -> Result<()> {
     let id = inc.session_id;
     let ip = inc.peer.ip;
     let sh = shared.clone();
-    serve(
+    let mut forward = None;
+    let screen_share = shared.confirm_screen_share.then(|| {
+        // 仍由 serve 发送 Bye 并关闭会话。单个会话可以被拒绝，同时仍接收全局的踢人通知。
+        let (kick, local) = watch::channel(ByeReason::Kicked);
+        let host_kick = std::mem::replace(&mut inc.kick, local);
+        forward = Some((host_kick.clone(), kick.clone()));
+        ScreenShare {
+            host_kick,
+            kick,
+            settings: QualitySettings::default(),
+            deadline: None,
+        }
+    });
+    let session = serve(
         inc,
         &*shared,
         video::QUEUE,
         audio::QUEUE,
         move |admitted, senders| {
-            // 控制端确认了握手才在列表里显示它、提醒本机用户（Platform::confirmed）
             let mut phone = Phone::new(sh, id, senders);
             phone.publish = Some((ip, admitted.clone()));
+            phone.screen_share = screen_share;
             phone
         },
-    )
-    .await
+    );
+    let Some((mut host_kick, kick)) = forward else {
+        return session.await;
+    };
+    let forward = async move {
+        while host_kick.changed().await.is_ok() {
+            kick.send_replace(*host_kick.borrow_and_update());
+        }
+    };
+    tokio::select! {
+        biased;
+        () = forward => bail!("the host connection closed"),
+        result = session => result,
+    }
+}
+
+struct ScreenShare {
+    host_kick: watch::Receiver<ByeReason>,
+    kick: watch::Sender<ByeReason>,
+    settings: QualitySettings,
+    deadline: Option<Instant>,
+}
+
+pub(crate) enum Event {
+    Broadcast(Result<Encoded, broadcast::error::RecvError>),
+    ScreenShareExpired,
 }
 
 /// 手机上的一个会话
@@ -53,12 +97,15 @@ pub(crate) struct Phone {
     broadcasts: Option<broadcast::Receiver<Encoded>>,
     /// 控制端确认了握手时在列表里显示的（[`Platform::confirmed`]）
     publish: Option<(std::net::IpAddr, Admitted)>,
+    screen_share: Option<ScreenShare>,
 }
 
 impl Phone {
     pub(crate) fn new(shared: Arc<Shared>, id: u64, senders: Senders) -> Self {
         // 剪贴板里的文件（控制端也支持时）：手机分享给 Airhand 的文件公告给这个会话的控制端（见 crate::files）
-        if let Some(f) = &senders.files {
+        if !shared.confirm_screen_share
+            && let Some(f) = &senders.files
+        {
             shared.files.lock().unwrap().insert(id, f.clone());
         }
         Self {
@@ -74,6 +121,7 @@ impl Phone {
             audio: senders.audio,
             broadcasts: None,
             publish: None,
+            screen_share: None,
         }
     }
 }
@@ -81,6 +129,10 @@ impl Phone {
 /// 会话随时可能在某个 await 处被取消（断网、更换控制码、停止共享）：清理工作放在 Drop 里
 impl Drop for Phone {
     fn drop(&mut self) {
+        if self.shared.confirm_screen_share {
+            self.shared.ended(self.id);
+            return;
+        }
         self.shared.files.lock().unwrap().remove(&self.id);
         self.shared.video.remove(self.id);
         self.shared.audio.unsubscribe(self.id);
@@ -122,7 +174,7 @@ impl Acks for VideoAcks {
 }
 
 impl Platform for Phone {
-    type Event = Result<Encoded, broadcast::error::RecvError>;
+    type Event = Event;
 
     fn acks(&self) -> Arc<dyn Acks> {
         Arc::new(VideoAcks {
@@ -131,10 +183,22 @@ impl Platform for Phone {
         })
     }
 
-    /// 控制端确认了握手：这时才在列表里显示它（Kotlin 随之提醒本机用户）。会话这时已经开始了（看得到画面）
+    /// 控制端确认了握手才显示在列表。开启确认时，只有本机用户同意后才订阅画面。
     fn confirmed(&mut self) {
         if let Some((ip, admitted)) = self.publish.take() {
-            self.shared.admitted(self.id, ip, &admitted);
+            let request = self.screen_share.as_mut().map(|screen_share| {
+                let deadline = Instant::now() + SCREEN_SHARE_TIMEOUT;
+                screen_share.deadline = Some(deadline);
+                ScreenShareRequest {
+                    deadline,
+                    host_kick: screen_share.host_kick.clone(),
+                    kick: screen_share.kick.clone(),
+                    out: self.out.clone(),
+                    video: self.video.clone(),
+                    settings: screen_share.settings,
+                }
+            });
+            self.shared.admitted(self.id, ip, &admitted, request);
         }
     }
 
@@ -159,21 +223,37 @@ impl Platform for Phone {
                 streams: 1,
             }))?;
             // iOS 本来就只能看（系统不允许注入触摸），不是缺了什么权限
-            if !info.input && info.platform != airhand_proto::session::Platform::Ios {
+            if !sh.confirm_screen_share
+                && !info.input
+                && info.platform != airhand_proto::session::Platform::Ios
+            {
                 self.out
                     .send(&HostMsg::Notice(Some(Notice::MissingPermissions {
                         screen: false,
                         input: true,
                     })))?;
             }
-            if let Some(e) = &info.encoder {
+            if !sh.confirm_screen_share
+                && let Some(e) = &info.encoder
+            {
                 self.out.send(&HostMsg::Encoder(e.clone()))?;
             }
-            if let Some(detail) = &info.capture_failure {
+            if !sh.confirm_screen_share
+                && let Some(detail) = &info.capture_failure
+            {
                 self.out.send(&HostMsg::Notice(Some(Notice::CaptureFailed {
                     detail: detail.clone(),
                 })))?;
             }
+        }
+        if sh.confirm_screen_share {
+            if let Some(screen_share) = &mut self.screen_share {
+                screen_share.settings = start.settings;
+            }
+            self.out.send(&HostMsg::Notice(Some(Notice::CaptureFailed {
+                detail: SCREEN_SHARE_WAITING.into(),
+            })))?;
+            return Ok(());
         }
         sh.video
             .subscribe(self.id, self.video.clone(), start.settings);
@@ -186,6 +266,23 @@ impl Platform for Phone {
 
     async fn request(&mut self, req: Request) -> Result<()> {
         let sh = &self.shared;
+        if sh.confirm_screen_share {
+            match req {
+                Request::Settings(settings) => {
+                    if let Some(screen_share) = &mut self.screen_share {
+                        screen_share.settings = settings;
+                    }
+                    sh.screen_share_settings(self.id, settings);
+                }
+                Request::Keyframe(Some((0, after))) => {
+                    sh.screen_share_keyframe(self.id, Some(after))
+                }
+                Request::Keyframe(None) => sh.screen_share_keyframe(self.id, None),
+                Request::ClipboardFiles(offer) => offer.ready(),
+                _ => {}
+            }
+            return Ok(());
+        }
         match req {
             // 晚到太久的输入已经换成了"释放所有按键"
             Request::Input(events) => sh.event(json!({ "type": "input", "events": events })),
@@ -214,14 +311,35 @@ impl Platform for Phone {
     }
 
     async fn next_event(&mut self) -> Self::Event {
-        match &mut self.broadcasts {
-            Some(rx) => rx.recv().await,
-            None => std::future::pending().await,
+        let broadcast = async {
+            match &mut self.broadcasts {
+                Some(rx) => Event::Broadcast(rx.recv().await),
+                None => std::future::pending().await,
+            }
+        };
+        if let Some(deadline) = self.screen_share.as_ref().and_then(|share| share.deadline) {
+            tokio::select! {
+                biased;
+                () = sleep_until(deadline) => Event::ScreenShareExpired,
+                event = broadcast => event,
+            }
+        } else {
+            broadcast.await
         }
     }
 
     async fn event(&mut self, event: Self::Event) -> Result<()> {
-        match event {
+        let msg = match event {
+            Event::Broadcast(msg) => msg,
+            Event::ScreenShareExpired => {
+                if let Some(share) = &mut self.screen_share {
+                    share.deadline = None;
+                }
+                self.shared.expire_screen_share(self.id);
+                return Ok(());
+            }
+        };
+        match msg {
             Ok(msg) => {
                 let lane = msg.lane();
                 match self.out.send_encoded(msg) {
@@ -379,5 +497,228 @@ mod tests {
         // 只发布一次
         phone.confirmed();
         assert!(lists(&host).is_empty());
+    }
+
+    struct Viewer {
+        phone: Phone,
+        closed: watch::Receiver<ByeReason>,
+        video: mpsc::Receiver<Bytes>,
+        audio: mpsc::Receiver<Bytes>,
+        control: queue::LaneReceiver,
+        _bulk: queue::LaneReceiver,
+    }
+
+    impl Viewer {
+        fn next_message(&mut self) -> HostMsg {
+            use airhand_proto::framing::{PREFIX, decode_known};
+
+            let frame = self.control.try_recv().unwrap();
+            decode_known(&frame[PREFIX..]).unwrap()
+        }
+    }
+
+    async fn confirmation_host() -> Host {
+        let cfg = serde_json::from_value(json!({
+            "server": "127.0.0.1:1", "fingerprint": "", "name": "test", "os": "HarmonyOS",
+            "version": "test", "reclaim": null, "displays": [], "codecs": ["h264"],
+            "input": true, "touch": true, "confirmScreenShare": true
+        }))
+        .unwrap();
+        let mut host = Arc::into_inner(Host::start(cfg).unwrap()).unwrap();
+        host.task.abort();
+        let _ = (&mut host.task).await;
+        host
+    }
+
+    async fn pending_viewer(host: &Host, id: u64, host_kick: &watch::Sender<ByeReason>) -> Viewer {
+        let (video_tx, video) = mpsc::channel(video::QUEUE);
+        let (audio_tx, audio) = mpsc::channel(audio::QUEUE);
+        let (out, control, bulk) = queue::channel();
+        let (kick, closed) = watch::channel(ByeReason::Kicked);
+        let mut phone = Phone::new(
+            host.shared.clone(),
+            id,
+            Senders {
+                out,
+                video: vec![video_tx],
+                audio: audio_tx,
+                files: None,
+            },
+        );
+        phone.screen_share = Some(ScreenShare {
+            host_kick: host_kick.subscribe(),
+            kick,
+            settings: QualitySettings::default(),
+            deadline: None,
+        });
+        phone.publish = Some((
+            "10.0.0.2".parse().unwrap(),
+            Admitted {
+                key: [0; 32],
+                name: "Desktop".into(),
+                os: "Mac".into(),
+                safety: "482-913".into(),
+                admission: airhand_link::host::Admission::Known,
+                settings: QualitySettings::default(),
+                audio: true,
+                view: Vec::new(),
+                privacy: false,
+            },
+        ));
+        phone
+            .start(Start {
+                settings: QualitySettings::default(),
+                audio: true,
+                view: Vec::new(),
+                privacy: false,
+            })
+            .await
+            .unwrap();
+        Viewer {
+            phone,
+            closed,
+            video,
+            audio,
+            control,
+            _bulk: bulk,
+        }
+    }
+
+    fn decide(host: &Host, id: u64, allow: bool) -> Result<()> {
+        host.call(
+            &json!({
+                "op": "screenShareDecision", "sessionId": id.to_string(), "allow": allow
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn screen_share_requires_confirmation_and_revokes_before_replacement() {
+        let host = confirmation_host().await;
+        let (kick, _) = watch::channel(ByeReason::Kicked);
+        let mut first = pending_viewer(&host, u64::MAX, &kick).await;
+        let mut second = pending_viewer(&host, 2, &kick).await;
+        assert!(matches!(
+            first.next_message(),
+            HostMsg::Hello(HostHello { touch: false, .. })
+        ));
+        assert!(
+            matches!(first.next_message(), HostMsg::Notice(Some(Notice::CaptureFailed { detail }))
+            if detail == "Waiting for screen sharing confirmation on the HarmonyOS device")
+        );
+        assert!(decide(&host, u64::MAX, true).is_err());
+        first.phone.confirmed();
+        second.phone.confirmed();
+
+        let push = || {
+            host.shared.video.push(
+                &[1],
+                true,
+                false,
+                0,
+                airhand_proto::session::Codec::AV1,
+                8,
+                8,
+            )
+        };
+        push();
+        assert!(first.video.try_recv().is_err());
+        assert!(second.video.try_recv().is_err());
+        decide(&host, u64::MAX, true).unwrap();
+        assert!(matches!(
+            first.next_message(),
+            HostMsg::Notice(Some(Notice::CaptureRecovered))
+        ));
+        assert!(matches!(
+            first.next_message(),
+            HostMsg::Notice(Some(Notice::MissingPermissions {
+                screen: false,
+                input: true
+            }))
+        ));
+        assert!(decide(&host, 2, true).is_err());
+        assert!(!second.closed.has_changed().unwrap());
+        push();
+        assert!(first.video.try_recv().is_ok());
+        assert!(second.video.try_recv().is_err());
+
+        first.phone.request(Request::Audio(true)).await.unwrap();
+        host.shared.audio.push(&[1], 0);
+        assert!(first.audio.try_recv().is_err());
+        first
+            .phone
+            .request(Request::Input(vec![InputEvent::ReleaseAll]))
+            .await
+            .unwrap();
+        first
+            .phone
+            .request(Request::Clipboard("test".into()))
+            .await
+            .unwrap();
+        while let Some(event) = host.poll_event(Duration::ZERO) {
+            let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+            assert!(!matches!(
+                event["type"].as_str(),
+                Some("audio" | "input" | "clipboard")
+            ));
+        }
+
+        decide(&host, u64::MAX, false).unwrap();
+        assert!(first.closed.has_changed().unwrap());
+        assert!(decide(&host, u64::MAX, true).is_err());
+        decide(&host, 2, true).unwrap();
+        push();
+        assert!(first.video.try_recv().is_err());
+        assert!(second.video.try_recv().is_ok());
+        drop(first);
+        drop(second);
+        assert!(decide(&host, 2, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_or_undeliverable_consent_cannot_start_video() {
+        let host = confirmation_host().await;
+        let (kick, _) = watch::channel(ByeReason::Kicked);
+        let mut expired = pending_viewer(&host, 1, &kick).await;
+        expired.phone.confirmed();
+        let deadline = Instant::now();
+        expired.phone.screen_share.as_mut().unwrap().deadline = Some(deadline);
+        host.shared
+            .controllers
+            .lock()
+            .unwrap()
+            .screen_share(1)
+            .unwrap()
+            .deadline = deadline;
+        assert!(decide(&host, 1, true).is_err());
+        let event = tokio::time::timeout(Duration::from_secs(1), expired.phone.next_event())
+            .await
+            .unwrap();
+        expired.phone.event(event).await.unwrap();
+        assert!(expired.closed.has_changed().unwrap());
+
+        let mut slow = pending_viewer(&host, 2, &kick).await;
+        slow.phone.confirmed();
+        // Leave room for CaptureRecovered, but none for the view-only notice.
+        while slow
+            .phone
+            .out
+            .send(&HostMsg::Notice(Some(Notice::CaptureRecovered)))
+            .is_ok()
+        {}
+        slow.control.try_recv().unwrap();
+        assert!(decide(&host, 2, true).is_err());
+        assert!(slow.closed.has_changed().unwrap());
+        host.shared.video.push(
+            &[1],
+            true,
+            false,
+            0,
+            airhand_proto::session::Codec::AV1,
+            8,
+            8,
+        );
+        assert!(slow.video.try_recv().is_err());
     }
 }

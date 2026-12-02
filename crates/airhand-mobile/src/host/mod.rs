@@ -27,14 +27,17 @@ use airhand_link::host::{
 use airhand_link::secure::{Identity, PairingAttempt};
 use airhand_proto::handshake::PublicKey;
 use airhand_proto::session::{
-    Codec, DisplayInfo, EncoderInfo, HostMsg, Notice, Platform, SystemAction,
+    ByeReason, Codec, DisplayInfo, EncoderInfo, HostMsg, Notice, Platform, QualitySettings,
+    SystemAction,
 };
 use airhand_proto::signal::Reclaim;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::ctl::LinkSettings;
 use crate::queue::Queue;
@@ -69,6 +72,9 @@ pub struct HostConfig {
     /// 告诉控制端的平台（默认 Android）。iOS 只能被看：不能操作是这个平台本来就这样，不提示"缺少权限"
     #[serde(default = "default_platform")]
     pub platform: Platform,
+    /// 每次连接都需要本机用户确认才共享画面。此模式只允许观看。
+    #[serde(default)]
+    pub confirm_screen_share: bool,
 }
 
 fn default_platform() -> Platform {
@@ -97,6 +103,8 @@ pub enum Op {
     Permissions { input: bool },
     /// 屏幕采集失败（`None` 表示恢复了）
     Capture { failure: Option<String> },
+    /// 确认或撤销指定控制端的屏幕共享。
+    ScreenShareDecision { session_id: String, allow: bool },
     /// 声音采集失败（`None` 表示恢复了）
     Audio { failure: Option<String> },
     /// 手机的剪贴板有新文本（Android 10 起应用在后台读不到剪贴板，只有前台时才会有）
@@ -133,7 +141,8 @@ pub(crate) struct Shared {
     /// 发给所有会话的消息（显示器变化、编码器信息、提示、剪贴板……），已编码（同一条消息只编码一次），
     /// 带着走哪条通道（见 `airhand_link::host::queue`）
     pub broadcast: broadcast::Sender<Encoded>,
-    controllers: Mutex<Vec<ControllerView>>,
+    controllers: Mutex<Controllers>,
+    confirm_screen_share: bool,
     /// 配对码和配对过的控制端（认的是它们在端到端握手里的公钥，服务器冒充不了），由 Kotlin 保存
     pairing: Pairing,
     /// 本机的端到端加密身份
@@ -175,12 +184,66 @@ pub(crate) struct ControllerView {
     pub just_paired: bool,
 }
 
+#[derive(Default)]
+struct Controllers {
+    sessions: Vec<Controller>,
+    viewer: Option<u64>,
+}
+
+struct Controller {
+    view: ControllerView,
+    screen_share: Option<ScreenShareRequest>,
+}
+
+struct ScreenShareRequest {
+    deadline: Instant,
+    host_kick: watch::Receiver<ByeReason>,
+    kick: watch::Sender<ByeReason>,
+    out: Outbox,
+    video: mpsc::Sender<Bytes>,
+    settings: QualitySettings,
+}
+
+impl ScreenShareRequest {
+    fn connected(&self) -> bool {
+        matches!(self.host_kick.has_changed(), Ok(false)) && !self.video.is_closed()
+    }
+}
+
+impl Controllers {
+    fn screen_share(&mut self, session_id: u64) -> Option<&mut ScreenShareRequest> {
+        self.sessions
+            .iter_mut()
+            .find(|c| c.view.id == session_id)?
+            .screen_share
+            .as_mut()
+    }
+}
+
 impl Shared {
     pub fn event(&self, v: serde_json::Value) {
         self.events.push(v.to_string());
     }
 
     fn broadcast(&self, msg: &HostMsg) {
+        // 采集状态只属于正在观看的会话，不能覆盖其他控制端的等待提示。
+        if self.confirm_screen_share
+            && matches!(
+                msg,
+                HostMsg::Encoder(_)
+                    | HostMsg::Notice(Some(
+                        Notice::CaptureFailed { .. } | Notice::CaptureRecovered
+                    ))
+            )
+        {
+            let mut controllers = self.controllers.lock().unwrap();
+            if let Some(viewer) = controllers.viewer
+                && let Some(request) = controllers.screen_share(viewer)
+            {
+                let _ = request.out.send(msg);
+            }
+            return;
+        }
         // 剪贴板（最多 1 MiB）走大块通道，不挡控制消息：Outbox 按消息挑通道
         let _ = self.broadcast.send(Outbox::encode(msg));
     }
@@ -189,27 +252,141 @@ impl Shared {
         self.broadcast(&HostMsg::Notice(Some(n)));
     }
 
-    fn report_controllers(&self) {
-        let list = self.controllers.lock().unwrap().clone();
+    fn report_controllers(&self, controllers: &Controllers) {
+        let list: Vec<_> = controllers.sessions.iter().map(|c| &c.view).collect();
         self.event(json!({ "type": "controllers", "list": list }));
     }
 
-    /// 控制端确认了握手：在列表里显示它（Kotlin 随之提醒本机用户有人连上来了）
-    pub fn admitted(
+    /// 控制端确认握手后，先登记屏幕共享请求，再在列表里显示它。
+    fn admitted(
         &self,
         session_id: u64,
         ip: std::net::IpAddr,
         admitted: &airhand_link::host::Admitted,
+        screen_share: Option<ScreenShareRequest>,
     ) {
-        self.controllers.lock().unwrap().push(ControllerView {
-            id: session_id,
-            key: hex(&admitted.key),
-            name: admitted.name.clone(),
-            ip: ip.to_string(),
-            safety: admitted.safety.clone(),
-            just_paired: admitted.admission == Admission::Paired,
+        let mut controllers = self.controllers.lock().unwrap();
+        if screen_share
+            .as_ref()
+            .is_some_and(|request| !request.connected())
+        {
+            return;
+        }
+        controllers.sessions.push(Controller {
+            view: ControllerView {
+                id: session_id,
+                key: hex(&admitted.key),
+                name: admitted.name.clone(),
+                ip: ip.to_string(),
+                safety: admitted.safety.clone(),
+                just_paired: admitted.admission == Admission::Paired,
+            },
+            screen_share,
         });
-        self.report_controllers();
+        self.report_controllers(&controllers);
+    }
+
+    fn remove_controller(&self, controllers: &mut Controllers, session_id: u64) {
+        let Some(index) = controllers
+            .sessions
+            .iter()
+            .position(|c| c.view.id == session_id)
+        else {
+            return;
+        };
+        if controllers.viewer == Some(session_id) {
+            // 先退订旧会话，再允许下一个会话观看。
+            self.video.remove(session_id);
+            self.video.reset_config();
+            controllers.viewer = None;
+        }
+        controllers.sessions.remove(index);
+        self.report_controllers(controllers);
+    }
+
+    fn screen_share_decision(&self, session_id: u64, allow: bool) -> Result<()> {
+        ensure!(
+            self.confirm_screen_share,
+            "Screen sharing confirmation is disabled"
+        );
+        let mut controllers = self.controllers.lock().unwrap();
+        let viewer = controllers.viewer;
+        let request = controllers
+            .screen_share(session_id)
+            .context("The screen sharing request is no longer active")?;
+        ensure!(
+            request.connected(),
+            "The screen sharing request is no longer active"
+        );
+        ensure!(
+            viewer == Some(session_id) || Instant::now() < request.deadline,
+            "The screen sharing request expired"
+        );
+
+        if !allow {
+            request.kick.send_replace(ByeReason::Kicked);
+            self.remove_controller(&mut controllers, session_id);
+        } else if viewer != Some(session_id) {
+            ensure!(
+                viewer.is_none(),
+                "Another controller is already viewing the screen"
+            );
+            let queued = request
+                .out
+                .send(&HostMsg::Notice(Some(Notice::CaptureRecovered)))
+                .and_then(|()| {
+                    request
+                        .out
+                        .send(&HostMsg::Notice(Some(Notice::MissingPermissions {
+                            screen: false,
+                            input: true,
+                        })))
+                });
+            if let Err(error) = queued {
+                request.kick.send_replace(ByeReason::Kicked);
+                self.remove_controller(&mut controllers, session_id);
+                return Err(error.into());
+            }
+            self.video
+                .subscribe(session_id, request.video.clone(), request.settings);
+            controllers.viewer = Some(session_id);
+        }
+        Ok(())
+    }
+
+    fn screen_share_settings(&self, session_id: u64, settings: QualitySettings) {
+        let mut controllers = self.controllers.lock().unwrap();
+        if controllers.viewer == Some(session_id) {
+            self.video.set_settings(session_id, settings);
+        } else if let Some(request) = controllers.screen_share(session_id) {
+            request.settings = settings;
+        }
+    }
+
+    fn screen_share_keyframe(&self, session_id: u64, after: Option<u32>) {
+        if self.controllers.lock().unwrap().viewer == Some(session_id) {
+            self.video.request_keyframe(session_id, after);
+        }
+    }
+
+    fn expire_screen_share(&self, session_id: u64) {
+        let mut controllers = self.controllers.lock().unwrap();
+        if controllers.viewer != Some(session_id)
+            && let Some(request) = controllers.screen_share(session_id)
+        {
+            request.kick.send_replace(ByeReason::Kicked);
+            self.remove_controller(&mut controllers, session_id);
+        }
+    }
+
+    fn remove_all_controllers(&self) {
+        let mut controllers = self.controllers.lock().unwrap();
+        if let Some(viewer) = controllers.viewer.take() {
+            self.video.remove(viewer);
+            self.video.reset_config();
+        }
+        controllers.sessions.clear();
+        self.report_controllers(&controllers);
     }
 }
 
@@ -244,6 +421,7 @@ impl Host {
         // 现在的配对状态给"共享本机"页显示（新生成的配对码上面已经发过一次，再发一次也没关系）
         KotlinStore(events.clone()).changed(&pairing.state());
         let (broadcast, _) = broadcast::channel(32);
+        let confirm_screen_share = cfg.confirm_screen_share;
         let shared = Arc::new(Shared {
             info: Mutex::new(Info {
                 hostname: cfg.link.name.clone(),
@@ -252,9 +430,13 @@ impl Host {
                 displays: cfg.displays,
                 codecs: cfg.codecs,
                 encoder: None,
-                input: cfg.input,
-                touch: cfg.touch,
-                actions: cfg.actions,
+                input: cfg.input && !confirm_screen_share,
+                touch: cfg.touch && !confirm_screen_share,
+                actions: if confirm_screen_share {
+                    Vec::new()
+                } else {
+                    cfg.actions
+                },
                 capture_failure: None,
                 platform: cfg.platform,
             }),
@@ -263,6 +445,7 @@ impl Host {
             events,
             broadcast,
             controllers: Mutex::default(),
+            confirm_screen_share,
             pairing,
             identity,
             files: Mutex::default(),
@@ -332,7 +515,8 @@ impl Host {
             }
             Op::Permissions { input } => {
                 let mut info = sh.info.lock().unwrap();
-                if info.input != input && info.platform != Platform::Ios {
+                if !sh.confirm_screen_share && info.input != input && info.platform != Platform::Ios
+                {
                     info.input = input;
                     drop(info);
                     sh.notice(Notice::MissingPermissions {
@@ -352,15 +536,30 @@ impl Host {
                     });
                 }
             }
-            Op::Audio { failure } => sh.audio.set_failure(failure),
+            Op::ScreenShareDecision { session_id, allow } => {
+                sh.screen_share_decision(
+                    session_id
+                        .parse()
+                        .context("Invalid screen sharing session ID")?,
+                    allow,
+                )?;
+            }
+            Op::Audio { failure } => {
+                if !sh.confirm_screen_share {
+                    sh.audio.set_failure(failure);
+                }
+            }
             Op::Clipboard { text } => {
-                if !text.is_empty() && text.len() <= airhand_proto::session::MAX_CLIPBOARD_TEXT {
+                if !sh.confirm_screen_share
+                    && !text.is_empty()
+                    && text.len() <= airhand_proto::session::MAX_CLIPBOARD_TEXT
+                {
                     sh.broadcast(&HostMsg::Clipboard { text });
                 }
             }
             Op::OfferFiles { files } => {
                 let provider = Arc::new(crate::files::FdFiles::new(files));
-                if !provider.is_empty() {
+                if !sh.confirm_screen_share && !provider.is_empty() {
                     for f in sh.files.lock().unwrap().values() {
                         f.offer(provider.clone());
                     }
@@ -396,16 +595,11 @@ impl HostEvents for Shared {
     }
 
     fn ended(&self, session_id: u64) {
-        self.controllers
-            .lock()
-            .unwrap()
-            .retain(|c| c.id != session_id);
-        self.report_controllers();
+        self.remove_controller(&mut self.controllers.lock().unwrap(), session_id);
     }
 
     fn offline(&self) {
-        self.controllers.lock().unwrap().clear();
-        self.report_controllers();
+        self.remove_all_controllers();
     }
 
     fn kicked(&self, cmd: HostCmd) {
