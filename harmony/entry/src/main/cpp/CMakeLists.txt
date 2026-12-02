@@ -38,7 +38,12 @@ FetchContent_Declare(opus
 FetchContent_MakeAvailable(opus)
 set_target_properties(opus PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(airhand SHARED napi_init.cpp video_decoder.cpp audio_renderer.cpp)
+add_library(airhand SHARED
+    napi_init.cpp
+    video_decoder.cpp
+    audio_renderer.cpp
+    host_bridge.cpp
+    host_capture.cpp)
 add_dependencies(airhand airhand_core)
 target_include_directories(airhand PRIVATE "${AIRHAND_ROOT}/ios/native/include")
 target_link_options(airhand PRIVATE -Wl,--no-undefined)
@@ -46,6 +51,9 @@ target_link_libraries(airhand PRIVATE
     "${AIRHAND_CORE}"
     libace_napi.z.so
     libnative_media_vdec.so
+    libnative_media_venc.so
+    libnative_avscreen_capture.so
+    libnative_display_manager.so
     Opus::opus
     libohaudio.so
     libnative_media_codecbase.so

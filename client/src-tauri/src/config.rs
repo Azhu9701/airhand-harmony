@@ -186,6 +186,9 @@ pub fn path() -> Option<PathBuf> {
     }
     #[cfg(all(not(windows), not(test)))]
     {
+        if let Some(path) = crate::harmony_usb::debug_config() {
+            return Some(path);
+        }
         let base = dirs::config_dir()?;
         #[cfg(target_os = "macos")]
         let dir = base.join(BUNDLE_ID);

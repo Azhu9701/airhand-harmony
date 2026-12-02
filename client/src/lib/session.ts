@@ -691,7 +691,10 @@ export class RemoteSession {
           if (this.notice?.kind === RECOVERS[n.kind]) this.notice = null;
         } else if (n.kind === "missingPermissions" && !n.screen && !n.input) {
           // 对方把权限都打开了：撤下之前的权限提示
-          if (this.notice?.kind === "missingPermissions" || this.notice?.kind === "androidNoInput") this.notice = null;
+          if (this.notice?.kind === "missingPermissions" || this.notice?.kind === "androidNoInput"
+            || this.notice?.kind === "harmonyViewOnly") this.notice = null;
+        } else if (n.kind === "missingPermissions" && this.hostOs === "HarmonyOS" && !n.screen) {
+          this.notice = { kind: "harmonyViewOnly" };
         } else if (n.kind === "missingPermissions" && this.hostPlatform === "android") {
           // 对方是手机：缺的是 Airhand 的"远程操作"（无障碍服务），不是 Mac 的系统权限
           this.notice = { kind: "androidNoInput" };
@@ -1334,10 +1337,10 @@ export class RemoteSession {
     this.emit();
   }
 
-  setInteractive(v: boolean) {
+  setInteractive(v: boolean, remoteInput = v) {
     this.interactive = v;
-    this.input.interactive = v;
-    if (!v) this.releaseAll();
+    this.input.interactive = remoteInput;
+    if (!remoteInput) this.releaseAll();
     this.layout();
   }
 

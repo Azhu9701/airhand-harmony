@@ -284,6 +284,11 @@ export default {
   "session.waitingHint": "对方已离线，重新上线后会自动连接",
   "session.attempt": "第 {n} 次尝试",
   "session.noClipboard": "本机剪贴板没有文本",
+  "session.usbControl": "USB 调试操控",
+  "session.usbHint": "通过本机已授权的 USB 调试连接发送点按和滑动",
+  "session.wirelessControl": "无线调试操控",
+  "session.wirelessHint": "通过本机已授权的鸿蒙无线调试连接发送点按和滑动",
+  "session.phoneDebugError": "调试操作失败，请检查调试连接和手机共享状态",
   "session.typed": "已键入 {n} 个字符",
 
   // 声音 / 音画同步提示
@@ -372,6 +377,7 @@ export default {
   "notice.h264Undecodable": "本机无法解码 H.264 画面",
   "notice.codecFallback": "本机无法解码 {codec} 画面，已改用 {to}",
   "notice.noOpus": "本机不支持 Opus 解码，无法播放远程声音",
+  "notice.harmonyViewOnly": "鸿蒙手机正在共享屏幕，可在此观看画面。",
   "notice.iosViewOnly": "对方是 iPhone / iPad：iOS 不允许别的应用操作它，只能看不能操作",
   "notice.androidNoInput": "对方手机没有开启 Airhand 的“远程操作”（无障碍服务），只能看不能操作。需要手机的主人在 Airhand 的“共享本机”页里开启",
   "notice.fileError": "“{name}”传不了：{reason}",

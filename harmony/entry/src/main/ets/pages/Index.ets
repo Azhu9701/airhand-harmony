@@ -6,6 +6,7 @@ import { KeyCode } from '@kit.InputKit';
 import { KeyboardAvoidMode as IMEAvoidMode, LengthMetrics, window } from '@kit.ArkUI';
 import airhand from 'libairhand.so';
 import { FoldCrease, setAirhandSessionLive } from '../entryability/EntryAbility';
+import { HostSharePage } from '../host/HostSharePage';
 import { ActionIcon } from './ActionIcons';
 import { RemoteIme } from './RemoteIme';
 import { TouchFeedback } from './TouchFeedback';
@@ -230,6 +231,7 @@ struct Index {
   @State private relayProblem: string = '';
   @State private relayConfig: RelayConfig | undefined = undefined;
   @State private relaySettingsOpen: boolean = false;
+  @State private hostShareOpen: boolean = false;
   @State private relayAddress: string = '';
   @State private relayFingerprint: string = '';
   @State private relaySettingsProblem: string = '';
@@ -401,6 +403,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.hostShareOpen) {
+      this.hostShareOpen = false;
+      return true;
+    }
     if (this.relaySettingsOpen) {
       if (this.relayConfig || this.checkingRelay) {
         this.closeRelaySettings();
@@ -2456,6 +2462,12 @@ struct Index {
           if (this.relayProblem) {
             Text(this.relayProblem).fontColor(ERROR).fontSize(14).width('100%');
           }
+          if (this.phase === 'idle' && !this.codePageOpen && this.relayConfig) {
+            Button({ type: ButtonType.Normal }) {
+              this.IconLabel({ icon: ActionIcon.Monitor, label: '共享手机屏幕', tint: INK, fontSize: 15 });
+            }.id('airhand_share_phone').width('100%').height(48).backgroundColor(PANEL).borderRadius(12)
+              .accessibilityText('共享手机屏幕').onClick(() => { this.hostShareOpen = true; });
+          }
           if (this.devicesOpen && this.phase === 'live' && !this.codePageOpen) {
             Button({ type: ButtonType.Normal }) {
               this.IconLabel({ icon: ActionIcon.Connect, label: `返回 ${this.hostName} 的会话`, tint: ACCENT, fontSize: 14 });
@@ -2904,7 +2916,9 @@ struct Index {
           .visibility(this.devicesOpen || this.relaySettingsOpen ? Visibility.Hidden : Visibility.Visible)
           .accessibilityLevel(this.sessionSheet || this.devicesOpen || this.relaySettingsOpen ? 'no-hide-descendants' : 'auto');
       }
-      if (this.relaySettingsOpen) {
+      if (this.hostShareOpen && this.relayConfig) {
+        HostSharePage({ relay: this.relayConfig, onBack: () => { this.hostShareOpen = false; } });
+      } else if (this.relaySettingsOpen) {
         this.RelaySettingsPanel();
       } else if (this.phase !== 'live' || this.devicesOpen) {
         Column() {

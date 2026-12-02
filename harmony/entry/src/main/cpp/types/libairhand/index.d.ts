@@ -8,5 +8,13 @@ declare const airhand: {
   pollSessionEvent(handle: number): string | undefined;
   sendInput(handle: number, json: string): void;
   setAudio(handle: number, enabled: boolean): void;
+  hostStart(config: string): number;
+  hostPoll(handle: number): string | undefined;
+  hostCall(handle: number, command: string): void;
+  hostStop(handle: number): void;
+  hostCaptureStart(width: number, height: number): number;
+  hostCapturePoll(capture: number): string | undefined;
+  hostCaptureBind(capture: number, host: number): void;
+  hostCaptureStop(capture: number): void;
 };
 export default airhand;

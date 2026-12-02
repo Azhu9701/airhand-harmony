@@ -273,6 +273,11 @@ const en: Record<MsgKey, Msg> = {
   "session.waitingHint": "The remote computer went offline. You'll be reconnected automatically as soon as it's back",
   "session.attempt": "Attempt {n}",
   "session.noClipboard": "No text on the local clipboard",
+  "session.usbControl": "USB debug control",
+  "session.usbHint": "Send taps and swipes over the authorized local USB debugging connection",
+  "session.wirelessControl": "Wireless debug control",
+  "session.wirelessHint": "Send taps and swipes over the authorized HarmonyOS wireless debugging connection",
+  "session.phoneDebugError": "Debug input failed. Check the debugging connection and phone screen sharing.",
   "session.typed": (p) => `Typed ${p.n} ${plural(p.n, "character", "characters")}`,
 
   "audio.muted": "Muted. The remote computer stopped capturing sound",
@@ -369,6 +374,7 @@ const en: Record<MsgKey, Msg> = {
   "fileError.busy": "too many transfers at once, try again shortly",
   "fileError.tooMany": "the folder has too many items",
   "fileError.closed": "the connection was lost",
+  "notice.harmonyViewOnly": "The HarmonyOS phone is sharing its screen for viewing.",
   "notice.iosViewOnly": "The remote is an iPhone / iPad: iOS doesn't let other apps control it, so you can only watch",
   "notice.androidNoInput":
     "Remote control (Airhand's accessibility service) is off on the remote phone, so you can watch but not control it. The phone's owner can turn it on in Airhand → Share screen",

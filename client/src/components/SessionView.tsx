@@ -3,6 +3,7 @@ import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
+import { useHarmonyDebug } from "../lib/harmony-usb";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import { SCROLL_STYLES } from "../lib/scroll-style";
@@ -37,19 +38,19 @@ import { Popover } from "./Popover";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
-export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: boolean }) {
+export function CanvasHost({ s, interactive, debugEnabled = false }: { s: RemoteSession; interactive: boolean; debugEnabled?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const scrollStyle = useStore((st) => st.scrollStyle);
   useLayoutEffect(() => {
     const el = ref.current!;
     s.attach(el);
-    s.setInteractive(interactive);
+    s.setInteractive(interactive, interactive && !debugEnabled);
     if (interactive) s.focus();
     return () => {
       s.setInteractive(false);
       s.detach();
     };
-  }, [s, interactive]);
+  }, [s, interactive, debugEnabled]);
   const native = interactive && s.scaleMode === "native";
   // 自动滚动、边缘滚动时不显示滚动条（见 scroll-style.ts）
   return <div ref={ref} className={`canvas-host ${native ? "native" : ""} ${native && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""}`} />;
@@ -168,6 +169,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const debugError = useCallback(() => setToast(t("session.phoneDebugError")), []);
+  const phoneDebug = useHarmonyDebug(s, debugError);
   /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
   // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
@@ -299,6 +302,14 @@ export function SessionView({ s }: { s: RemoteSession }) {
         </div>
 
         <div className="tb-right">
+          {phoneDebug.transport !== null && (
+            <button className={`tb-btn ${phoneDebug.enabled ? "on" : ""}`} aria-pressed={phoneDebug.enabled}
+              title={t(phoneDebug.transport === "usb" ? "session.usbHint" : "session.wirelessHint")}
+              onClick={phoneDebug.toggle}>
+              <IconPointer size={17} />
+              <span>{t(phoneDebug.transport === "usb" ? "session.usbControl" : "session.wirelessControl")}</span>
+            </button>
+          )}
           {s.displays.length > 1 && (
             <div className="menu-anchor">
               <button className="tb-btn" onClick={() => toggleMenu("display")} title={t("session.switchDisplay")}>
@@ -664,7 +675,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
         }}
       >
-        <CanvasHost s={s} interactive={s.state === "live"} />
+        <CanvasHost s={s} interactive={s.state === "live"} debugEnabled={phoneDebug.enabled} />
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
         {s.state !== "live" && (
@@ -730,7 +741,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
 
-        {s.notice && (
+        {s.notice && !(phoneDebug.enabled && s.notice.kind === "harmonyViewOnly") && (
           <div className="notice" onClick={() => s.dismissNotice()}>
             <IconWarn size={16} />
             <span>{noticeText(s.notice)}</span>

@@ -1,6 +1,6 @@
 # Airhand for HarmonyOS
 
-[Airhand](https://github.com/sqlpxc/airhand) 的 HarmonyOS 原生控制端。支持折叠屏布局、触控板和直触、系统输入法、长按离线听写、远端声音和双向文字剪贴板。需要一台 Airhand 中继和已运行 Airhand 的被控设备。
+[Airhand](https://github.com/sqlpxc/airhand) 的 HarmonyOS 原生应用，用于远程操控电脑和共享手机屏幕。手机操控电脑时，支持折叠屏布局、触控板和直触、系统输入法、长按离线听写、远端声音和双向文字剪贴板。两台设备需要运行 Airhand 并连接同一台中继。
 
 ## 连接电脑
 
@@ -10,9 +10,42 @@
 
 中继配置保存在手机上，设备与配对记录按中继保存。使用旧版客户端配对过的用户，可在填写原中继时勾选「沿用旧版配对」。
 
+## 在电脑上观看手机屏幕
+
+1. 让手机和电脑上的 Airhand 连接同一台中继。
+2. 在手机设备页打开「共享手机屏幕」，点「开始共享」，在鸿蒙系统窗口选中屏幕并确认。
+3. 在电脑上输入手机显示的控制码，首次连接时还需输入配对码。连接后，可核对手机和电脑显示的安全校验码。
+4. 在手机上点「停止共享」，或通过系统共享提示结束。折叠、展开或旋转造成屏幕变化后，需重新确认共享。
+
+屏幕共享需要 API 24 或更高的鸿蒙手机或平板，以及系统屏幕采集和 H.264 硬件编码支持。通过中继配对的电脑可以观看。
+
+首次共享后，手机会按中继保存控制码、配对码和已配对电脑。再次共享时会从同一中继取回控制码。需要更新配对码时，可在共享页点「更换配对码」。
+
+### 在 macOS 调试控制台操作手机
+
+在自己的鸿蒙设备上开启开发者模式，通过 USB 或同一局域网内的无线调试连接 Mac，并在手机上确认调试授权。让手机开始共享后，从共享页读取当前控制码。Mac 调试构建使用华为 UITest 发送点按和滑动。
+
+在仓库的 `client` 目录执行以下命令，填入本地调试配置文件、DevEco 的 `hdc` 路径、`hdc list targets -v` 中的 USB 序列号和当前控制码。配置文件至少包含与手机相同的 `server` 和 `server_fp`。
+
+```sh
+npm ci
+AIRHAND_DEV_CONTROLLER=1 \
+  AIRHAND_DEV_HARMONY_CONFIG="/absolute/path/to/debug-config.toml" \
+  AIRHAND_DEV_HARMONY_HDC="/absolute/path/to/hdc" \
+  AIRHAND_DEV_HARMONY_USB="YOUR_USB_DEVICE_SERIAL" \
+  AIRHAND_DEV_HARMONY_CODE="YOUR_CONTROL_CODE" \
+  npm run tauri dev
+```
+
+使用无线调试时，先用 `hdc tconn` 连接手机在「无线调试」页面显示的 IP 和端口。把命令中的 `AIRHAND_DEV_HARMONY_USB` 那一行改成 `AIRHAND_DEV_HARMONY_TCP="手机显示的IP:端口"`。
+
+在 Mac 控制台按正常流程与手机配对，开启工具栏的「USB 调试操控」或「无线调试操控」。在画面中点按，或拖动后松开鼠标发送滑动。改变折叠姿态或屏幕方向后，需在手机上重新确认共享。
+
+[HOScrcpy](https://gitcode.com/OpenHarmonyToolkitsPlaza/HOScrcpy) 提供了鸿蒙调试操作的参考。手势通过 [华为 UITest](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides-V13/arkxtest-guidelines-V13) 发送。
+
 ## 构建和安装
 
-需要 DevEco Studio、HarmonyOS 6.0（API 20）SDK（含 OpenHarmony Native 工具链），以及装有 `aarch64-unknown-linux-ohos` 目标的 Rust。已在 Apple 芯片的 Mac 上验证构建。
+需要 DevEco Studio、含 OpenHarmony Native 工具链的鸿蒙 SDK，以及装有 `aarch64-unknown-linux-ohos` 目标的 Rust。屏幕采集使用较新的 SDK 接口，构建已在 Apple 芯片 Mac 和 API 26 SDK 上验证。控制端最低支持 HarmonyOS 6.0（API 20）。
 
 保留完整仓库目录。应用构建时复用 [`ios/native`](../ios/native) 的 Rust 接口，并通过 CMake 下载和校验 Opus 源码。
 

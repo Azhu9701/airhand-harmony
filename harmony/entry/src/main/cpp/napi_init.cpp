@@ -15,6 +15,8 @@
 
 #include "airhand.h"
 #include "audio_renderer.h"
+#include "host_bridge.h"
+#include "host_capture.h"
 #include "video_decoder.h"
 
 namespace {
@@ -332,6 +334,11 @@ napi_value Init(napi_env env, napi_value exports) {
         {"setAudio", nullptr, SetAudio, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
+    if (RegisterHostBridge(env, exports) != napi_ok) {
+        napi_throw_error(env, nullptr, "Unable to register host bridge");
+        return nullptr;
+    }
+    RegisterHostCapture(env, exports);
     return exports;
 }
 
