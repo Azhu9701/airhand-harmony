@@ -924,6 +924,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             console_url,
             harmony_usb::harmony_debug_transport,
+            harmony_usb::harmony_debug_connect,
             harmony_usb::harmony_debug_gesture,
             set_language,
             clipboard_text,

@@ -298,6 +298,22 @@ const en: Record<MsgKey, Msg> = {
   "session.wirelessControl": "Wireless debug control",
   "session.wirelessHint": "Send taps and swipes over the authorized HarmonyOS wireless debugging connection",
   "session.phoneDebugError": "Debug input failed. Check the debugging connection and phone screen sharing.",
+
+  // 控制手机（鸿蒙，连接 USB 或无线调试后可以点按、滑动）
+  "phoneControl.title": "Control the phone",
+  "phoneControl.entry": "Control phone",
+  "phoneControl.usbTip": "Connect the phone with USB and allow debugging when it asks.",
+  "phoneControl.wirelessTip": "Or turn on wireless debugging on the phone and enter the IP address and port it shows.",
+  "phoneControl.placeholder": "IP:port (e.g. 192.168.1.20:10178)",
+  "phoneControl.connect": "Connect",
+  "phoneControl.connecting": "Connecting…",
+  "phoneControl.connected": "Phone connected. You can control it now.",
+  "phoneControl.noTarget": "No phone found. Connect it with USB or start wireless debugging on the phone.",
+  "phoneControl.multipleTargets": "More than one phone is connected. Disconnect the others and try again.",
+  "phoneControl.hdcUnavailable": "The hdc tool was not found. Install DevEco Studio or add hdc to PATH.",
+  "phoneControl.invalidEndpoint": "Enter the IP address and port shown in the phone's wireless debugging settings.",
+  "phoneControl.connectFailed": "Could not connect to a phone at that address.",
+  "phoneControl.unsupported": "Phone control works on macOS.",
   "session.typed": (p) => `Typed ${p.n} ${plural(p.n, "character", "characters")}`,
 
   "audio.muted": "Muted. The remote computer stopped capturing sound",

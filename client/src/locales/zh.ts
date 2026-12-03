@@ -309,6 +309,22 @@ export default {
   "session.wirelessControl": "无线调试操控",
   "session.wirelessHint": "通过本机已授权的鸿蒙无线调试连接发送点按和滑动",
   "session.phoneDebugError": "调试操作失败，请检查调试连接和手机共享状态",
+
+  // 控制手机（鸿蒙，连接 USB 或无线调试后可以点按、滑动）
+  "phoneControl.title": "控制手机",
+  "phoneControl.entry": "控制手机",
+  "phoneControl.usbTip": "用数据线连接手机，并在手机上允许调试。",
+  "phoneControl.wirelessTip": "或在手机上打开无线调试，把显示的 IP 地址和端口填在下面。",
+  "phoneControl.placeholder": "IP:端口（如 192.168.1.20:10178）",
+  "phoneControl.connect": "连接",
+  "phoneControl.connecting": "连接中…",
+  "phoneControl.connected": "手机已连接，可以控制了。",
+  "phoneControl.noTarget": "没有发现手机。请用数据线连接，或在手机上打开无线调试。",
+  "phoneControl.multipleTargets": "连接了多台手机。请断开其它手机后再试。",
+  "phoneControl.hdcUnavailable": "找不到 hdc 工具。请安装 DevEco Studio，或把 hdc 加入 PATH。",
+  "phoneControl.invalidEndpoint": "请填写手机无线调试里显示的 IP 地址和端口。",
+  "phoneControl.connectFailed": "无法连接到该地址上的手机。",
+  "phoneControl.unsupported": "手机控制目前只在 macOS 上可用。",
   "session.typed": "已键入 {n} 个字符",
 
   // 声音 / 音画同步提示

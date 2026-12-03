@@ -1269,6 +1269,42 @@ kbd {
 .display-menu {
   width: 340px;
 }
+/* 控制手机面板：USB/无线调试引导和地址输入 */
+.phone-menu {
+  width: 320px;
+  padding: 10px;
+  gap: 6px;
+}
+.phone-tip {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.phone-connect {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+.phone-connect input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--edge-2);
+  border-radius: 8px;
+  background: var(--well);
+  color: var(--text);
+  font-size: 13px;
+}
+.phone-connect input::placeholder {
+  color: var(--text-3);
+}
+.phone-error {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #ff9a9a;
+}
 /* 显示器菜单的一行：选它 + 右边放到单独窗口里 / 放回来的按钮 */
 .dd-row {
   display: flex;

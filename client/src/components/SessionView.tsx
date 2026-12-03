@@ -3,7 +3,7 @@ import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
-import { useHarmonyDebug } from "../lib/harmony-usb";
+import { phoneErrorKey, useHarmonyDebug } from "../lib/harmony-usb";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import { SCROLL_STYLES } from "../lib/scroll-style";
@@ -100,7 +100,7 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "quality" | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "mic" | "privacy" | "sessions";
+type Menu = null | "quality" | "mouse" | "scale" | "keys" | "display" | "clipboard" | "audio" | "mic" | "phone" | "privacy" | "sessions";
 
 /** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
@@ -171,6 +171,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [toast, setToast] = useState<string | null>(null);
   const debugError = useCallback(() => setToast(t("session.phoneDebugError")), []);
   const phoneDebug = useHarmonyDebug(s, debugError);
+  // 无线调试面板里填的地址（IP:端口）
+  const [phoneEndpoint, setPhoneEndpoint] = useState("");
+  const connectPhone = useCallback(async () => {
+    if (await phoneDebug.connect(phoneEndpoint)) {
+      setMenu(null);
+      setToast(t("phoneControl.connected"));
+      s.focus();
+    }
+  }, [phoneDebug, phoneEndpoint, s]);
   /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
   // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
@@ -302,6 +311,42 @@ export function SessionView({ s }: { s: RemoteSession }) {
         </div>
 
         <div className="tb-right">
+          {s.hostOs === "HarmonyOS" && phoneDebug.transport === null && (
+            <div className="menu-anchor">
+              <button className={`tb-btn ${menu === "phone" ? "on" : ""}`} title={t("phoneControl.title")}
+                onClick={() => toggleMenu("phone")}>
+                <IconPointer size={17} />
+                <span>{t("phoneControl.entry")}</span>
+                <IconChevron size={14} />
+              </button>
+              {menu === "phone" && (
+                <Dropdown onClose={closeMenu} className="phone-menu">
+                  <p className="phone-tip">{t("phoneControl.usbTip")}</p>
+                  <p className="phone-tip">{t("phoneControl.wirelessTip")}</p>
+                  <div className="phone-connect">
+                    <input
+                      value={phoneEndpoint}
+                      placeholder={t("phoneControl.placeholder")}
+                      onChange={(e) => setPhoneEndpoint(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !phoneDebug.connecting) void connectPhone();
+                      }}
+                    />
+                    <button
+                      className="tb-btn"
+                      disabled={phoneDebug.connecting || !phoneEndpoint.trim()}
+                      onClick={() => void connectPhone()}
+                    >
+                      {t(phoneDebug.connecting ? "phoneControl.connecting" : "phoneControl.connect")}
+                    </button>
+                  </div>
+                  {phoneDebug.connectError !== null && (
+                    <p className="phone-error">{t(phoneErrorKey(phoneDebug.connectError))}</p>
+                  )}
+                </Dropdown>
+              )}
+            </div>
+          )}
           {phoneDebug.transport !== null && (
             <button className={`tb-btn ${phoneDebug.enabled ? "on" : ""}`} aria-pressed={phoneDebug.enabled}
               title={t(phoneDebug.transport === "usb" ? "session.usbHint" : "session.wirelessHint")}

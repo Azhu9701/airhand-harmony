@@ -1,19 +1,52 @@
 //! Gestures over the authorized HDC connection for a HarmonyOS development session.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::WebviewWindow;
 
+/// 开发期把控制台的配置指到别处（`config::path` 和开发期单实例名会用；跟控制手机的转正无关）。
 pub(super) fn debug_config() -> Option<PathBuf> {
     #[cfg(all(target_os = "macos", debug_assertions))]
     {
         std::env::var_os("AIRHAND_DEV_CONTROLLER")?;
-        local::Connection::configured()?;
+        dev::connection_configured()?;
         let path = PathBuf::from(std::env::var_os("AIRHAND_DEV_HARMONY_CONFIG")?);
         return (path.is_absolute() && path.is_file()).then_some(path);
     }
     #[cfg(not(all(target_os = "macos", debug_assertions)))]
     None
+}
+
+/// 开发期（仅 debug 构建）保持原 AIRHAND_DEV_* 被控端配置判断，给 `debug_config` 用。
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod dev {
+    use std::net::SocketAddr;
+
+    pub(super) fn connection_configured() -> Option<()> {
+        match (
+            std::env::var_os("AIRHAND_DEV_HARMONY_USB"),
+            std::env::var_os("AIRHAND_DEV_HARMONY_TCP"),
+        ) {
+            (Some(value), None) => {
+                let key = value.into_string().ok()?;
+                (!key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                    .then_some(())
+            }
+            (None, Some(value)) => {
+                let key = value.into_string().ok()?;
+                let address: SocketAddr = key.parse().ok()?;
+                (address.port() != 0).then_some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 控制通道状态：`transport` 有值表示可以开控制；`error` 是给前端引导用的机器错误码。
+#[derive(Serialize)]
+pub(super) struct PhoneStatus {
+    transport: Option<&'static str>,
+    error: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -31,36 +64,46 @@ pub(super) struct PhoneGesture {
 }
 
 #[tauri::command]
-pub(super) fn harmony_debug_transport(code: &str) -> Option<&'static str> {
-    #[cfg(all(target_os = "macos", debug_assertions))]
+pub(super) async fn harmony_debug_transport() -> PhoneStatus {
+    #[cfg(target_os = "macos")]
     {
-        return local::Target::for_code(code).map(|target| target.transport());
+        return local::status().await;
     }
-    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    #[cfg(not(target_os = "macos"))]
     {
-        let _ = code;
-        None
+        unsupported()
+    }
+}
+
+/// 连接指定的无线地址（IP:端口，来自手机「无线调试」界面）；留空就只重新枚举一遍。
+#[tauri::command]
+pub(super) async fn harmony_debug_connect(endpoint: Option<String>) -> PhoneStatus {
+    #[cfg(target_os = "macos")]
+    {
+        return local::connect(endpoint).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = endpoint;
+        unsupported()
     }
 }
 
 #[tauri::command]
 pub(super) async fn harmony_debug_gesture(
     window: WebviewWindow,
-    code: String,
     width: u32,
     height: u32,
     gesture: PhoneGesture,
 ) -> Result<(), String> {
-    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[cfg(target_os = "macos")]
     {
-        let target = local::Target::for_code(&code).ok_or("Phone debug control is unavailable")?;
-        return target.gesture(window, (width, height), gesture).await;
+        return local::gesture(window, (width, height), gesture).await;
     }
-    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (
             window,
-            code,
             width,
             height,
             gesture.from.x,
@@ -68,96 +111,245 @@ pub(super) async fn harmony_debug_gesture(
             gesture.to,
             gesture.duration_ms,
         );
-        Err("Phone debug control requires the macOS debug build".into())
+        Err("Phone debug control requires macOS".into())
     }
 }
 
-#[cfg(all(target_os = "macos", debug_assertions))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn unsupported() -> PhoneStatus {
+    PhoneStatus {
+        transport: None,
+        error: Some("unsupported"),
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod local {
-    use super::{GesturePoint, PhoneGesture, WebviewWindow};
-    use std::{env, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
+    use super::{GesturePoint, PhoneGesture, PhoneStatus, WebviewWindow};
+    use std::{
+        env,
+        net::SocketAddr,
+        path::{Path, PathBuf},
+        process::Stdio,
+        sync::Mutex as SyncMutex,
+        time::Duration,
+    };
     use tokio::{process::Command, sync::Mutex, time::timeout};
 
     static INPUT: Mutex<()> = Mutex::const_new(());
+    /// 自动找到的 hdc 绝对路径：找到一次就记住，下次直接用
+    static HDC: SyncMutex<Option<PathBuf>> = SyncMutex::new(None);
 
-    pub(super) struct Connection {
+    /// hdc 发现顺序：配置里记的路径 → PATH → DevEco Studio 自带 → ~/Library/Huawei 下的 toolchains
+    fn discover_hdc() -> Option<PathBuf> {
+        if let Some(found) = HDC.lock().ok().and_then(|found| found.clone()) {
+            if found.is_file() {
+                return Some(found);
+            }
+        }
+        let found = hdc_candidates()
+            .into_iter()
+            .find(|candidate| candidate.is_file())?;
+        if let Ok(mut cache) = HDC.lock() {
+            *cache = Some(found.clone());
+        }
+        let _ = crate::config::save_harmony_hdc_path(&found.to_string_lossy());
+        tracing::info!(path = %found.display(), "found the HarmonyOS hdc tool");
+        Some(found)
+    }
+
+    fn hdc_candidates() -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(configured) = crate::config::settings().harmony_hdc_path.clone() {
+            candidates.push(PathBuf::from(configured));
+        }
+        if let Some(path) = env::var_os("PATH") {
+            candidates.extend(env::split_paths(&path).map(|dir| dir.join("hdc")));
+        }
+        let sdk = Path::new("/Applications/DevEco-Studio.app/Contents/sdk");
+        if let Ok(entries) = std::fs::read_dir(sdk) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("openharmony/toolchains/hdc"));
+            }
+        }
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            let huawei = home.join("Library/Huawei");
+            if huawei.is_dir() {
+                find_hdc(&huawei, 0, &mut candidates);
+            }
+        }
+        candidates
+    }
+
+    /// 递归找 `toolchains/hdc`（深度限制防止目录挂得太深）
+    fn find_hdc(dir: &Path, depth: usize, candidates: &mut Vec<PathBuf>) {
+        if depth > 6 {
+            return;
+        }
+        let candidate = dir.join("toolchains/hdc");
+        if candidate.is_file() {
+            candidates.push(candidate);
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                find_hdc(&path, depth + 1, candidates);
+            }
+        }
+    }
+
+    /// 无线地址必须是 IP:端口，端口不能是 0
+    fn parse_endpoint(endpoint: &str) -> Result<SocketAddr, ()> {
+        let address: SocketAddr = endpoint.parse().map_err(|_| ())?;
+        (address.port() != 0).then_some(address).ok_or(())
+    }
+
+    /// 当前控制通道状态（没有就给前端一个引导用的错误码）
+    pub(super) async fn status() -> PhoneStatus {
+        let Some(hdc) = discover_hdc() else {
+            return PhoneStatus {
+                transport: None,
+                error: Some("hdcUnavailable"),
+            };
+        };
+        let targets = match run(&hdc, &["list", "targets", "-v"]).await {
+            Ok(targets) => targets,
+            Err(_) => {
+                return PhoneStatus {
+                    transport: None,
+                    error: Some("hdcFailed"),
+                };
+            }
+        };
+        let connections = Connection::parse_all(&targets);
+        match connections.len() {
+            0 => PhoneStatus {
+                transport: None,
+                error: Some("noTarget"),
+            },
+            1 => PhoneStatus {
+                transport: Some(connections[0].transport()),
+                error: None,
+            },
+            _ => PhoneStatus {
+                transport: None,
+                error: Some("multipleTargets"),
+            },
+        }
+    }
+
+    /// 连上指定的无线地址（要的话先 `hdc tconn`），然后重新枚举一遍返回最新状态
+    pub(super) async fn connect(endpoint: Option<String>) -> PhoneStatus {
+        let Some(hdc) = discover_hdc() else {
+            return PhoneStatus {
+                transport: None,
+                error: Some("hdcUnavailable"),
+            };
+        };
+        if let Some(endpoint) = endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            match parse_endpoint(endpoint) {
+                Ok(address) => {
+                    if let Err(error) = run(&hdc, &["tconn", &address.to_string()]).await {
+                        tracing::warn!("hdc tconn {endpoint} failed: {error}");
+                    }
+                }
+                Err(_) => {
+                    return PhoneStatus {
+                        transport: None,
+                        error: Some("invalidEndpoint"),
+                    };
+                }
+            }
+        }
+        status().await
+    }
+
+    /// 用当前唯一的连接执行一次手势
+    pub(super) async fn gesture(
+        window: WebviewWindow,
+        size: (u32, u32),
+        gesture: PhoneGesture,
+    ) -> Result<(), String> {
+        let Some(hdc) = discover_hdc() else {
+            return Err("No HDC tool found; install DevEco Studio or add hdc to PATH".into());
+        };
+        let targets = run(&hdc, &["list", "targets", "-v"]).await?;
+        let connections = Connection::parse_all(&targets);
+        let connection = match connections.as_slice() {
+            [only] => only,
+            [] => {
+                return Err(
+                    "No phone is connected over HDC. Connect one and allow debugging.".into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "More than one phone is connected; disconnect the others and try again".into(),
+                );
+            }
+        };
+        Target {
+            hdc,
+            connection: connection.clone(),
+        }
+        .gesture(window, size, gesture)
+        .await
+    }
+
+    #[derive(Clone)]
+    struct Connection {
         key: String,
         kind: &'static str,
     }
 
     impl Connection {
-        pub(super) fn configured() -> Option<Self> {
-            match (
-                env::var_os("AIRHAND_DEV_HARMONY_USB"),
-                env::var_os("AIRHAND_DEV_HARMONY_TCP"),
-            ) {
-                (Some(value), None) => {
-                    let key = value.into_string().ok()?;
-                    (!key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-                        .then_some(Self { key, kind: "USB" })
-                }
-                (None, Some(value)) => {
-                    let key = value.into_string().ok()?;
-                    let address: SocketAddr = key.parse().ok()?;
-                    (address.port() != 0).then_some(Self { key, kind: "TCP" })
-                }
-                _ => None,
-            }
-        }
-
-        fn is_connected(&self, targets: &str) -> bool {
-            targets.lines().any(|line| {
+        /// 解析 `hdc list targets -v`，只要 Connected 的行（列：key kind 状态……）
+        fn parse_all(targets: &str) -> Vec<Self> {
+            let mut connections = Vec::new();
+            for line in targets.lines() {
                 let mut fields = line.split_whitespace();
-                fields.next() == Some(self.key.as_str())
-                    && fields.next() == Some(self.kind)
-                    && fields.next() == Some("Connected")
-            })
-        }
-    }
-
-    pub(super) struct Target {
-        hdc: PathBuf,
-        connection: Connection,
-    }
-
-    impl Target {
-        pub(super) fn for_code(code: &str) -> Option<Self> {
-            env::var_os("AIRHAND_DEV_CONTROLLER")?;
-            let code = code.replace(' ', "");
-            let configured = env::var("AIRHAND_DEV_HARMONY_CODE").ok()?;
-            let connection = Connection::configured()?;
-            let hdc = PathBuf::from(env::var_os("AIRHAND_DEV_HARMONY_HDC")?);
-            if code.len() != 6
-                || !code.bytes().all(|n| n.is_ascii_digit())
-                || code != configured
-                || !hdc.is_absolute()
-                || !hdc.is_file()
-            {
-                return None;
+                let (Some(key), Some(kind), Some("Connected")) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                let kind = match kind {
+                    "USB" => "USB",
+                    "TCP" => "TCP",
+                    _ => continue,
+                };
+                connections.push(Self {
+                    key: key.into(),
+                    kind,
+                });
             }
-            Some(Self { hdc, connection })
+            connections
         }
 
-        pub(super) fn transport(&self) -> &'static str {
-            if self.connection.kind == "USB" {
+        fn transport(&self) -> &'static str {
+            if self.kind == "USB" {
                 "usb"
             } else {
                 "wireless"
             }
         }
+    }
+
+    struct Target {
+        hdc: PathBuf,
+        connection: Connection,
+    }
+
+    impl Target {
+        fn transport(&self) -> &'static str {
+            self.connection.transport()
+        }
 
         async fn run(&self, args: &[&str]) -> Result<String, String> {
-            let mut command = Command::new(&self.hdc);
-            command.args(args).stdin(Stdio::null()).kill_on_drop(true);
-            let output = timeout(Duration::from_secs(3), command.output())
-                .await
-                .map_err(|_| "HDC request timed out")?
-                .map_err(|_| "Could not start HDC")?;
-            let text = String::from_utf8_lossy(&output.stdout);
-            if !output.status.success() || text.lines().any(|line| line.starts_with("[Fail]")) {
-                return Err("HDC request failed".into());
-            }
-            Ok(text.into_owned())
+            run(&self.hdc, args).await
         }
 
         async fn shell(&self, args: &[&str]) -> Result<String, String> {
@@ -166,7 +358,7 @@ mod local {
             self.run(&command).await
         }
 
-        pub(super) async fn gesture(
+        async fn gesture(
             &self,
             window: WebviewWindow,
             size: (u32, u32),
@@ -181,10 +373,6 @@ mod local {
             check_focus(&window)?;
             let from = pixel(gesture.from, size)?;
             let to = gesture.to.map(|p| pixel(p, size)).transpose()?;
-            let targets = self.run(&["list", "targets", "-v"]).await?;
-            if !self.connection.is_connected(&targets) {
-                return Err("The configured HDC target is offline. Check the phone’s debugging authorization.".into());
-            }
             let display = self
                 .shell(&["hidumper", "-s", "DisplayManagerService", "-a", "-a"])
                 .await?;
@@ -228,6 +416,20 @@ mod local {
         }
     }
 
+    async fn run(hdc: &Path, args: &[&str]) -> Result<String, String> {
+        let mut command = Command::new(hdc);
+        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        let output = timeout(Duration::from_secs(3), command.output())
+            .await
+            .map_err(|_| "HDC request timed out")?
+            .map_err(|_| "Could not start HDC")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || text.lines().any(|line| line.starts_with("[Fail]")) {
+            return Err("HDC request failed".into());
+        }
+        Ok(text.into_owned())
+    }
+
     fn check_focus(window: &WebviewWindow) -> Result<(), String> {
         if window.label() != "main" || !window.is_focused().unwrap_or(false) {
             return Err("Focus the Airhand console before using phone debug control".into());
@@ -261,28 +463,37 @@ mod local {
         use super::Connection;
 
         #[test]
-        fn connects_only_to_the_configured_debug_transport() {
-            let wireless = Connection {
-                key: "192.0.2.10:10178".into(),
-                kind: "TCP",
-            };
-            let usb = Connection {
-                key: "TestSerial".into(),
-                kind: "USB",
-            };
+        fn parses_only_connected_usb_and_tcp_targets() {
             let targets = "TestSerial	USB	Connected
 192.0.2.10:10178	TCP	Connected
 ";
+            let parsed = Connection::parse_all(targets);
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].key, "TestSerial");
+            assert_eq!(parsed[0].kind, "USB");
+            assert_eq!(parsed[1].key, "192.0.2.10:10178");
+            assert_eq!(parsed[1].kind, "TCP");
 
-            assert!(wireless.is_connected(targets));
-            assert!(usb.is_connected(targets));
-            assert!(!wireless.is_connected(
+            // 离线、未知 kind 和空行都不算
+            let parsed = Connection::parse_all(
                 "192.0.2.10:10178 TCP Offline
-OtherPhone USB Connected"
-            ));
-            assert!(!wireless.is_connected("192.0.2.10:10178 USB Connected"));
-            assert!(!wireless.is_connected("192.0.2.10:10179 TCP Connected"));
-            assert!(!usb.is_connected("TestSerial TCP Connected"));
+OtherPhone USB Connected
+
+UnknownKind Foo Connected",
+            );
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].key, "OtherPhone");
+
+            assert!(Connection::parse_all("").is_empty());
+        }
+
+        #[test]
+        fn wireless_endpoints_must_have_a_port() {
+            let address = super::parse_endpoint("192.0.2.10:10178").unwrap();
+            assert_eq!(address.to_string(), "192.0.2.10:10178");
+            assert!(super::parse_endpoint("192.0.2.10:0").is_err());
+            assert!(super::parse_endpoint("192.0.2.10").is_err());
+            assert!(super::parse_endpoint("").is_err());
         }
     }
 }

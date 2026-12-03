@@ -129,6 +129,11 @@ pub struct Settings {
     pub update_channel: crate::update::Channel,
     /// 自动检查更新（`check_updates`）。同上
     pub check_updates: bool,
+    /// 控制台自动找到的 HarmonyOS hdc 工具路径（`harmony_hdc_path`，macOS 控制端，见 `crate::harmony_usb`）。
+    /// 模板里没有它：连接手机时自动找一次（[`save_harmony_hdc_path`]，下次直接用；装了新的 DevEco Studio
+    /// 之后删掉这一行让它重新找）
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub harmony_hdc_path: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -147,6 +152,7 @@ impl Default for Settings {
             update_channel: crate::update::Channel::Stable,
             check_updates: true,
             saved_code: None,
+            harmony_hdc_path: None,
         }
     }
 }
@@ -276,6 +282,12 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("check_updates").and_then(|v| v.as_bool()) {
         s.check_updates = v;
+    }
+    if let Some(v) = doc.get("harmony_hdc_path").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            s.harmony_hdc_path = Some(v.to_string());
+        }
     }
     if let Some(v) = doc.get("language").and_then(|v| v.as_str()) {
         s.language = Lang::from_code(v);
@@ -1066,6 +1078,29 @@ fn pause_awdl_note() -> String {
     tr!(
         "# 远程控制时暂停隔空投送（macOS）：用 Wi-Fi 联网、被远程控制或者控制别的电脑时暂停 AWDL（隔空投送、隔空播放、随航、通用控制等用的 Wi-Fi 直连），远程控制不再周期性地卡顿，结束后恢复。要装一个小组件，在菜单栏图标的菜单\"远程控制时暂停隔空投送\"里打开、关掉时记下\n",
         "# Pause AirDrop during remote control (macOS): while on Wi-Fi and being controlled or controlling another computer, pause AWDL (the Wi-Fi peer-to-peer link of AirDrop, AirPlay, Sidecar, Universal Control and the like) so remote control doesn't stutter now and then; it resumes afterwards. Needs a small helper; saved when you switch \"Pause AirDrop during remote control\" in the menu bar icon's menu\n"
+    )
+}
+
+/// 保存自动找到的 HarmonyOS hdc 工具路径（连接手机时记下，macOS 控制端，见 [`crate::harmony_usb`]）
+#[cfg(target_os = "macos")]
+pub fn save_harmony_hdc_path(path: &str) -> Result<()> {
+    edit(|doc| {
+        put_setting(
+            doc,
+            "harmony_hdc_path",
+            toml_edit::value(path),
+            harmony_hdc_path_note,
+        );
+        Ok(())
+    })
+}
+
+/// `harmony_hdc_path` 前面的说明
+#[cfg(target_os = "macos")]
+fn harmony_hdc_path_note() -> String {
+    tr!(
+        "# 控制台自动找到的 HarmonyOS hdc 工具路径：连接手机时找一次就记下，下次直接用。装了新的 DevEco Studio、\n",
+        "# 或者想让它重新找时，删掉这一行\n"
     )
 }
 
