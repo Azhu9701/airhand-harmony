@@ -3,7 +3,7 @@ declare const airhand: {
   stop(handle: number): void;
   call(handle: number, json: string): Promise<string>;
   pollEvent(handle: number): string | undefined;
-  attach(handle: number, sid: number, surfaceId: string): boolean;
+  attach(handle: number, sid: number, surfaceId: string, generation: number): boolean;
   detach(handle: number): void;
   pollSessionEvent(handle: number): string | undefined;
   sendInput(handle: number, json: string): void;

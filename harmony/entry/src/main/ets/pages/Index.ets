@@ -70,8 +70,23 @@ interface ToolButtonOptions {
   action: () => void;
 }
 
+/// 一路画面看哪个显示器、属于哪个分配代次（被控端换源时递增，旧代次的帧要丢掉）。
+interface DisplayStream {
+  display: number;
+  generation: number;
+}
+
+/// 连不上的时候界面该怎么办（`airhand-link` 的 `policy::Retry`）：`stop` 停手，
+/// `whenOnline` 等这台被控端上线，`after` 过 `delayMs` 再试并把 `failures` 带回去。
+interface Retry {
+  action: string;
+  delayMs?: number;
+  failures?: number;
+}
+
 interface Problem {
   kind: string;
+  recovery?: Retry;
 }
 
 interface RelayState {
@@ -161,7 +176,8 @@ interface SessionEvent {
   touch?: boolean;
   text?: string;
   displays?: RemoteDisplay[];
-  current?: number;
+  shown?: DisplayStream[];
+  maxStreams?: number;
   stream?: number;
   width?: number;
   height?: number;
@@ -171,7 +187,7 @@ interface SessionEvent {
   direct?: boolean;
   notice?: HostNotice;
   reason?: Problem;
-  retry?: boolean;
+  recovery?: Retry;
 }
 
 type ContactPhase = 'down' | 'move' | 'up' | 'cancel';
@@ -269,6 +285,8 @@ struct Index {
   @State private clipboardStatus: string = '';
   @State private displays: RemoteDisplay[] = [];
   @State private currentDisplay: number = -1;
+  /// 第 0 路画面现在绑定的是哪个显示器的哪个代次（见 `DisplayStream`）。
+  @State private currentGeneration: number = 0;
   @State private pendingDisplay: number = -1;
   @State private videoPreset: string = 'balanced';
   @State private pictureProblem: string = '';
@@ -324,6 +342,10 @@ struct Index {
   private displayTimer: number = -1;
   private connectGeneration: number = 0;
   private retryCount: number = 0;
+  /// 连续失败的次数，按 `Retry::After` 的要求带回下一次 `connect`。
+  private retryFailures: number = 0;
+  /// 媒体线程当前按哪个代次解画面；`-1` 表示还没接上。
+  private attachedGeneration: number = -1;
   private visible: boolean = true;
   private soundUpdate: Promise<void> = Promise.resolve();
   private orientationChanged: boolean = false;
@@ -1009,6 +1031,9 @@ struct Index {
       const response = await airhand.call(handle, JSON.stringify({
         cmd: 'connect', code: code, resume: record?.resume ?? null, hostKey: record?.hostKey ?? null,
         pairing: !reconnecting && this.pairingFor === code && this.pairing ? this.pairing : null,
+        // 握手必须明确说这是哪种会话；缺了它新版核心直接拒绝，不会退回桌面控制。
+        mode: { kind: 'desktop' },
+        failures: this.retryFailures,
         audio: this.visible && this.soundEnabled,
         settings: this.remoteQuality(this.selectedPreset(), record?.directTouch === true)
       }));
@@ -1030,6 +1055,7 @@ struct Index {
         this.changedHostCode = '';
         this.confirmIdentity = false;
         this.retryCount = 0;
+        this.retryFailures = 0;
         this.closeCodePage();
         this.code = '';
         this.phase = 'live';
@@ -1061,15 +1087,6 @@ struct Index {
         this.phase = 'waiting';
         this.scheduleReconnect(8000);
         return;
-      case 'notConnected':
-      case 'serverLost':
-      case 'serverTimeout':
-        if (reconnecting && this.retryCount < 3) {
-          this.retryCount++;
-          this.scheduleReconnect(this.retryCount * 1500);
-          return;
-        }
-        break;
       case 'kicked': {
         const record = this.readHost(code);
         if (record?.resume) {
@@ -1083,10 +1100,37 @@ struct Index {
         }
         break;
       }
+      default:
+        // 重连策略由核心给（见 `Retry`），界面不再自己数次数。
+        if (this.followRecovery(problem?.recovery, reconnecting)) {
+          return;
+        }
+        break;
     }
     this.code = code;
     this.codePageOpen = this.codePageOpen || !this.hasDeviceColumns();
     this.phase = 'idle';
+  }
+
+  /// 按核心给的 `Retry` 决定要不要再试；返回 true 表示已经排上了重试。
+  private followRecovery(recovery: Retry | undefined, reconnecting: boolean): boolean {
+    switch (recovery?.action) {
+      case 'whenOnline':
+        this.phase = 'waiting';
+        this.scheduleReconnect(8000);
+        return true;
+      case 'after': {
+        if (!reconnecting && this.retryFailures >= 4) {
+          return false;
+        }
+        this.retryFailures = recovery.failures ?? (this.retryFailures + 1);
+        this.phase = 'reconnecting';
+        this.scheduleReconnect(recovery.delayMs ?? 1000);
+        return true;
+      }
+      default:
+        return false;
+    }
   }
 
   private scheduleReconnect(delayMs: number): void {
@@ -1177,12 +1221,15 @@ struct Index {
       return;
     }
     try {
-      this.surfaceReady = airhand.attach(this.handle, this.sid, this.surfaceId);
+      // 代次一起交给媒体线程：换源之后旧代次的帧不能再喂给新解码器。
+      this.surfaceReady = airhand.attach(this.handle, this.sid, this.surfaceId, this.currentGeneration);
     } catch {
       this.surfaceReady = false;
     }
     if (!this.surfaceReady) {
       this.captureNotice = '无法打开远程画面，请断开后重新连接';
+    } else {
+      this.attachedGeneration = this.currentGeneration;
     }
   }
 
@@ -1191,6 +1238,7 @@ struct Index {
       airhand.detach(this.handle);
     }
     this.surfaceReady = false;
+    this.attachedGeneration = -1;
     this.hasFrames = false;
   }
 
@@ -1234,6 +1282,8 @@ struct Index {
     this.pictureProblem = '';
     this.displays = [];
     this.currentDisplay = -1;
+    this.currentGeneration = 0;
+    this.attachedGeneration = -1;
     this.clearDisplayRequest();
     this.qualityPending = false;
   }
@@ -1286,18 +1336,18 @@ struct Index {
         const devicesOpen = this.devicesOpen;
         this.closeSession();
         this.problem = problemText(event.reason ?? { kind: 'sessionEnded' });
-        if (event.retry !== false) {
+        if (event.recovery?.action === 'after' || event.recovery?.action === 'whenOnline') {
           this.activeCode = code;
           this.activeHost = activeHost;
           this.devicesOpen = devicesOpen;
           this.soundEnabled = soundEnabled;
           this.viewOnly = viewOnly;
-          this.phase = 'reconnecting';
-          this.scheduleReconnect(1000);
-        } else {
-          this.code = code;
-          this.codePageOpen = !this.hasDeviceColumns();
+          if (this.followRecovery(event.recovery, true)) {
+            break;
+          }
         }
+        this.code = code;
+        this.codePageOpen = !this.hasDeviceColumns();
         break;
       }
     }
@@ -1339,21 +1389,45 @@ struct Index {
     }
   }
 
+  /// `hello` / `displays` 都带 `shown`（每一路看哪个显示器、哪个代次）。本客户端只看第 0 路，
+  /// 映射一变就要撤掉旧解码器、按新代次重建，然后回 `viewReady` ——被控端在收到它之前不发新代次的画面。
   private updateDisplays(event: SessionEvent): void {
     this.displays = event.displays ?? this.displays;
-    if (event.current !== undefined) {
-      if (this.currentDisplay >= 0 && this.currentDisplay !== event.current) {
+    const shown = event.shown ?? [];
+    if (shown.length === 0) {
+      this.currentDisplay = -1;
+      this.currentGeneration = 0;
+      return;
+    }
+    const binding = shown[0];
+    const moved = this.currentDisplay !== binding.display || this.currentGeneration !== binding.generation;
+    if (moved) {
+      if (this.currentDisplay >= 0) {
         this.closeKeyboard();
         this.cancelDictation();
         this.typingTarget = undefined;
         this.cancelGesture(true);
         this.resetViewport();
       }
-      this.currentDisplay = event.current;
-      if (this.pendingDisplay === event.current) {
+      this.currentDisplay = binding.display;
+      this.currentGeneration = binding.generation;
+      if (this.pendingDisplay === binding.display) {
         this.clearDisplayRequest();
       }
     }
+    this.confirmView(shown, moved);
+  }
+
+  /// 界面已经撤掉旧解码器和输出了：按新代次重新接上媒体，再回 `viewReady`。
+  private confirmView(shown: DisplayStream[], moved: boolean): void {
+    if (this.handle === 0 || this.sid === 0 || this.phase !== 'live') {
+      return;
+    }
+    if (moved && this.surfaceReady && this.attachedGeneration !== this.currentGeneration) {
+      this.detachSurface();
+      this.attachSurface();
+    }
+    this.pictureCommand(JSON.stringify({ cmd: 'viewReady', sid: this.sid, shown: shown }));
   }
 
   private clearDisplayRequest(): void {
@@ -1376,7 +1450,10 @@ struct Index {
       this.clearDisplayRequest();
       this.pictureProblem = '电脑暂未确认切换显示器';
     }, 4000);
-    const ok = await this.pictureCommand(JSON.stringify({ cmd: 'display', sid: sid, index: display.index }));
+    // 新版核心没有 `display` 命令：要看哪几路画面统一走 `view`（每路带短边上限，0 = 不限）。
+    const ok = await this.pictureCommand(JSON.stringify({
+      cmd: 'view', sid: sid, streams: [{ display: display.index, maxShort: 0 }]
+    }));
     if (!ok && this.sid === sid && this.pendingDisplay === display.index) {
       this.clearDisplayRequest();
       this.pictureProblem = '显示器未切换，请重试';

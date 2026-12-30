@@ -29,6 +29,34 @@ std::string Take(char* value) {
     return value ? std::string(value) : std::string();
 }
 
+// 画面包头（见 airhand-proto 的 media 模块）：定长 24 字节，之后是一串 `类型 u8 | 长度 u8 | 值`。
+// 头长度在第 3 个字节里，负载从那里开始；本版本认识的扩展只有"归属代次"（类型 2，u32 LE）。
+constexpr size_t MEDIA_HEADER_LEN = 24;
+constexpr uint8_t MEDIA_EXT_GENERATION = 2;
+
+/// 从画面包头里取归属代次。头长不合规、或者扩展被截断时返回 false（这个包要丢掉）。
+bool PacketGeneration(const uint8_t* packet, size_t size, uint32_t* generation) {
+    if (size < MEDIA_HEADER_LEN) return false;
+    const size_t header = packet[3];
+    if (header < MEDIA_HEADER_LEN || header > size) return false;
+    *generation = 0;
+    size_t offset = MEDIA_HEADER_LEN;
+    while (offset + 2 <= header) {
+        const uint8_t type = packet[offset];
+        const size_t length = packet[offset + 1];
+        const size_t value = offset + 2;
+        if (value + length > header) return false;
+        if (type == MEDIA_EXT_GENERATION && length == 4) {
+            *generation = static_cast<uint32_t>(packet[value]) |
+                (static_cast<uint32_t>(packet[value + 1]) << 8) |
+                (static_cast<uint32_t>(packet[value + 2]) << 16) |
+                (static_cast<uint32_t>(packet[value + 3]) << 24);
+        }
+        offset = value + length;
+    }
+    return true;
+}
+
 class Controller {
 public:
     explicit Controller(int64_t handle) : handle_(handle), inputThread_([this] { RunInput(); }) {}
@@ -50,13 +78,13 @@ public:
         if (audioEnabled_.exchange(enabled) && !enabled) resetAudio_ = true;
     }
 
-    bool Attach(uint32_t sid, uint64_t surfaceId) {
+    bool Attach(uint32_t sid, uint64_t surfaceId, uint32_t generation) {
         if (sid_ == sid && surface_ == surfaceId && mediaThread_.joinable()) return true;
         Detach();
         sid_ = sid;
         surface_ = surfaceId;
         stoppingMedia_ = false;
-        mediaThread_ = std::thread([this, sid, surfaceId] { RunMedia(sid, surfaceId); });
+        mediaThread_ = std::thread([this, sid, surfaceId, generation] { RunMedia(sid, surfaceId, generation); });
         return true;
     }
 
@@ -117,7 +145,7 @@ private:
         sessionEvents_.push_back(std::move(event));
     }
 
-    void RunMedia(uint32_t sid, uint64_t surfaceId) {
+    void RunMedia(uint32_t sid, uint64_t surfaceId, uint32_t generation) {
         using Clock = std::chrono::steady_clock;
         VideoDecoder decoder(surfaceId);
         std::unique_ptr<AudioRenderer> audio;
@@ -143,8 +171,13 @@ private:
                     audio = std::make_unique<AudioRenderer>();
                 }
                 audio->submit(data, size);
-            } else if (size >= 24 && data[0] == 1 && data[12] == 0) {
-                if (decoder.submit(data, size)) {
+            } else if (size >= MEDIA_HEADER_LEN && data[0] == 1 && data[12] == 0) {
+                uint32_t packetGeneration = 0;
+                if (!PacketGeneration(data, size, &packetGeneration)) {
+                    // 头都不合规：丢掉，别让解码器去猜。
+                } else if (packetGeneration != generation) {
+                    // 换源之前那一代的帧：既不解也不确认，等新代次的关键帧。
+                } else if (decoder.submit(data, size)) {
                     const uint32_t seq = static_cast<uint32_t>(data[4]) |
                         (static_cast<uint32_t>(data[5]) << 8) |
                         (static_cast<uint32_t>(data[6]) << 16) |
@@ -281,16 +314,18 @@ napi_value Poll(napi_env env, napi_callback_info info) {
 }
 
 napi_value Attach(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3]{};
+    size_t argc = 4;
+    napi_value argv[4]{};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     auto ctl = Lookup(env, argv[0]);
     uint32_t sid = 0;
     if (argv[1]) napi_get_value_uint32(env, argv[1], &sid);
     const auto surface = Text(env, argv[2]);
     const auto surfaceId = std::strtoull(surface.c_str(), nullptr, 10);
+    uint32_t generation = 0;
+    if (argv[3]) napi_get_value_uint32(env, argv[3], &generation);
     napi_value result;
-    napi_get_boolean(env, ctl && sid && surfaceId && ctl->Attach(sid, surfaceId), &result);
+    napi_get_boolean(env, ctl && sid && surfaceId && ctl->Attach(sid, surfaceId, generation), &result);
     return result;
 }
 
