@@ -44,22 +44,34 @@ GIT_CONFIG_GLOBAL=/dev/null CARGO_NET_GIT_FETCH_WITH_CLI=true \
 * 媒体线程按包头扩展（TLV 类型 2）过滤旧代次的帧，`attach` 多一个 `generation` 参数；
 * `crates/airhand-mobile/tests/harmony_json.rs` 覆盖以上全部命令与两个事件形状。
 
+### 已做（被控端：手机共享屏）
+
+上游把 host 模块重写了（多中继 `Registration`、`view_only` watch、`VideoHub`），分支 `harmonyos`
+上的旧实现 merge 不进来，所以是**按新结构重做**的，语义和旧版一致：
+
+* `HostConfig` 加 `confirmScreenShare`（`crates/airhand-mobile/src/host/mod.rs`）；
+* 开着它时 `Phone::start` 不注册画面和声音，只把开始时的画质记在 `pending` 里，并给这个会话发
+  `Notice::CaptureFailed { detail: "Waiting for screen sharing confirmation on the HarmonyOS device" }`；
+  控制端的 `Index.ets` 按这句英文显示"等待对方在鸿蒙设备上确认共享屏幕"；
+* `Op::ScreenShareDecision { server, token, sessionId, allow }` 经 `Host::decide_share`
+  → `Relay::decide_share` 回答会话；`allow=false` 或者 60 秒没人回答（`session::SCREEN_SHARE_TIMEOUT`）
+  都会发 `ByeReason::Kicked` 结束会话；
+* 等确认期间的 `settings` / `audio` 请求只改 `pending`，**不会**绕过确认把画面注册进去；
+* `HostShare.ets` 换成 `relays: [{ server, token, lanPort, fingerprint, trust, identity, reclaim,
+  pairing }]`，token 存在共享凭据文件里（`HostCredentials.token`）稳定复用；`input:false` /
+  `viewOnly:true`；`newPairingCode` / `screenShareDecision` 都带上 `server` + `token`。
+
+`crates/airhand-mobile/src/host/session.rs` 的 `screen_sharing_waits_for_the_local_user` 是这条
+路径的测试（确认之前收不到画面、同意之后开始收、拒绝时发 Bye）。
+
 ### 没做
 
-1. **被控端（手机共享屏）**：新版 `HostConfig` 是 `relays: [{server, token, fingerprint, trust,
-   identity, reclaim, pairing, lanPort}]`，`Op` 的每个变体都带 `server`/`token`；我们现在传的还是
-   顶层 `server`/`fingerprint`，`hostStart` 会失败（界面提示"无法获取本机控制码"）。
-   更要紧的是：**上游没有我们的"每次共享需本机确认"**（fork 的 `confirm_screen_share` /
-   `Op::ScreenShareDecision` / `SCREEN_SHARE_TIMEOUT`，见 `crates/airhand-mobile/src/host/session.rs`
-   在分支 `harmonyos` 上的改动）。上游把 host 模块重写了（多中继 `Registration`、`view_only`
-   watch、`VideoHub`），确认流程要在新结构上重做，不能 merge 过来。**在那之前不要只是把配置
-   改成 `relays` 就放行**——那会变成"注册上就一直共享"，是隐私回退。
-2. **RIV**：上游默认编码已经是 `Codec::Riv`（编号 4），移动端自动顺序 RIV → AV1 → HEVC → H.264。
+1. **RIV**：上游默认编码已经是 `Codec::Riv`（编号 4），移动端自动顺序 RIV → AV1 → HEVC → H.264。
    我们显式请求 `h264`，并且 `video_decoder.cpp` 会拒掉编号 > 1 的包，所以现在能跑但要靠被控端
    回退。要"文字清晰"就得接 `ah_riv_new` / `ah_riv_decode` 做双层合成。
-3. **P1 功能**：设备在线状态（`watchDevices`）、传输分辨率 Auto/Native 分离、多中继、剪贴板文件、
+2. **P1 功能**：设备在线状态（`watchDevices`）、传输分辨率 Auto/Native 分离、多中继、剪贴板文件、
    修饰键/快捷键面板。
-4. **桌面侧鸿蒙集成**：`harmony_usb.rs`（hdc 手势）、`local_host.rs`、前端 `LocalHostPanel` 原来
+3. **桌面侧鸿蒙集成**：`harmony_usb.rs`（hdc 手势）、`local_host.rs`、前端 `LocalHostPanel` 原来
    落在旧 Tauri `client/` 上，上游已把 `client/` 删掉换成 `desktop/`。要迁到
    `desktop/host/src/harmony_usb.rs`（去掉 tauri 依赖）+ `desktop/src/`（GPUI 重画面板）。
 

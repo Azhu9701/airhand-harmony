@@ -23,6 +23,9 @@ export interface HostCredentials {
   identity?: string;
   reclaim?: HostRegistration;
   pairing?: HostPairing;
+  /// 这一次"往这台中继共享"的本机标识（新版被控端每个 `relays` 项都要带 `token`，
+  /// 通知和操作都靠它指认是哪一台；不是凭据，但要稳定，重启后沿用同一个）
+  token?: string;
 }
 
 const MAX_RECORD_BYTES: number = 64 * 1024;
@@ -76,6 +79,9 @@ export class HostCredentialStore {
       }
       if (validHostRegistration(saved.reclaim)) {
         result.reclaim = saved.reclaim;
+      }
+      if (typeof saved.token === 'string' && /^[0-9a-zA-Z-]{8,64}$/.test(saved.token)) {
+        result.token = saved.token;
       }
       result.pairing = readHostPairing(saved.pairing?.code, saved.pairing?.locked, saved.pairing?.paired);
       this.lastRecord = raw;

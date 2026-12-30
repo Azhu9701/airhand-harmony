@@ -30,6 +30,15 @@ pub(super) fn test_session() -> (Arc<Host>, Arc<Session>) {
     (host, relay.session().unwrap())
 }
 
+/// 和 `test_session` 一样，但被控端要求每次连接都要本机用户确认共享（鸿蒙手机）。
+pub(super) fn test_confirming_session() -> (Arc<Host>, Arc<Session>) {
+    let mut cfg = config(json!([]));
+    cfg.confirm_screen_share = true;
+    let (host, _) = Host::capture(cfg);
+    let relay = fake(&host, "home:1", "home");
+    (host, relay.session().unwrap())
+}
+
 fn events(host: &Host) -> Vec<Value> {
     std::iter::from_fn(|| host.poll_event(Duration::ZERO))
         .map(|e| serde_json::from_str(&e).unwrap())

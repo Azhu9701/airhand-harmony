@@ -9,6 +9,7 @@
 use airhand_link::Problem;
 use airhand_link::controller::SessionEvent;
 use airhand_mobile::ctl::Cmd;
+use airhand_mobile::host::{HostConfig, Op};
 use airhand_proto::session::{DisplayInfo, DisplayStream};
 use serde_json::json;
 
@@ -112,4 +113,77 @@ fn closed_event_carries_the_recovery_decision() {
     assert!(v["recovery"]["action"].is_string(), "{v}");
     // 旧字段 `retry` 已经没了。
     assert!(v.get("retry").is_none());
+}
+
+// ── 被控端（手机共享屏）：`HostShare.ets` 发出去的原文 ────────────────────────
+
+fn host_config() -> serde_json::Value {
+    // `HostShare.ets` 的 listen()：新版是 `relays` 列表，每项带自己的 token / 身份 / 配对。
+    json!({
+        "relays": [{
+            "server": "relay.example.com:4433",
+            "token": "aabbccdd",
+            "lanPort": null,
+            "fingerprint": "",
+            "trust": null,
+            "identity": null,
+            "reclaim": null,
+            "pairing": null
+        }],
+        "name": "Airhand 鸿蒙手机",
+        "os": "HarmonyOS",
+        "version": "1.0.0",
+        "displays": [{"index": 0, "name": "手机屏幕", "x": 0, "y": 0, "width": 1080, "height": 2400, "primary": true}],
+        "codecs": ["h264"],
+        "input": false,
+        "viewOnly": true,
+        "touch": false,
+        "actions": [],
+        "confirmScreenShare": true
+    })
+}
+
+#[test]
+fn host_config_is_accepted_and_asks_for_confirmation() {
+    let cfg: HostConfig =
+        serde_json::from_value(host_config()).expect("鸿蒙端发的 HostConfig 被核心拒绝");
+    assert!(cfg.confirm_screen_share);
+    assert!(cfg.view_only);
+    assert_eq!(cfg.relays.len(), 1);
+    assert_eq!(cfg.relays[0].token, "aabbccdd");
+}
+
+#[test]
+fn old_host_config_shape_is_rejected() {
+    // 这也是 P0 修之前的形状（顶层 server/fingerprint/confirmScreenShare）：
+    // `ah_host_start` 会失败，界面提示"无法获取本机控制码"。
+    let old = json!({
+        "server": "relay.example.com:4433",
+        "fingerprint": "",
+        "name": "Airhand 鸿蒙手机",
+        "os": "HarmonyOS",
+        "version": "1.0.0",
+        "displays": [],
+        "codecs": ["h264"],
+        "input": false,
+        "confirmScreenShare": true
+    });
+    assert!(serde_json::from_value::<HostConfig>(old).is_err());
+}
+
+#[test]
+fn host_ops_match_the_core() {
+    for json in [
+        r#"{"op":"displays","displays":[{"index":0,"name":"手机屏幕","x":0,"y":0,"width":1080,"height":2400,"primary":true}]}"#,
+        r#"{"op":"newPairingCode","server":"relay.example.com:4433","token":"aabbccdd"}"#,
+        r#"{"op":"screenShareDecision","server":"relay.example.com:4433","token":"aabbccdd","sessionId":"7","allow":true}"#,
+        r#"{"op":"screenShareDecision","server":"relay.example.com:4433","token":"aabbccdd","sessionId":"7","allow":false}"#,
+    ] {
+        match serde_json::from_str::<Op>(json) {
+            Ok(_) => {}
+            Err(e) => panic!("鸿蒙端发的被控端操作被核心拒绝: {e}\n{json}"),
+        }
+    }
+    // 新版每个操作都要指明是哪一台（server + token）；旧的一条都不带，必须被拒。
+    assert!(serde_json::from_str::<Op>(r#"{"op":"newPairingCode"}"#).is_err());
 }

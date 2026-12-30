@@ -417,6 +417,18 @@ impl Relay {
             }
         }
     }
+
+    /// 本机用户回答了"要不要给他看屏幕"（见 `super::Op::ScreenShareDecision`）。
+    /// 等确认的会话已经不在了（对方断开、共享被停掉）就不算错。
+    pub(super) fn decide_share(&self, id: u64, allow: bool) -> anyhow::Result<()> {
+        let pending = self.shared.shares.lock().unwrap().remove(&id);
+        match pending {
+            Some(answer) => answer
+                .send(Some(allow))
+                .map_err(|_| anyhow::anyhow!("the session is gone")),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Gate for Relay {
@@ -538,6 +550,8 @@ impl Session {
     /// Stop media before the transport waits for the peer's final FIN.
     /// Also called by Drop if a handshake is cancelled before Phone exists.
     pub fn finish(&self) {
+        // 还等着确认的会话不会再有人回答它
+        self.relay.shared.shares.lock().unwrap().remove(&self.id);
         let mut clients = self.relay.clients.lock().unwrap();
         if let Some(entry) = clients.entries.remove(&self.id) {
             self.relay.remove_media(self.id);

@@ -8,6 +8,7 @@
 //! 显示器、编码器、权限这些变化经广播发给所有会话。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use airhand_link::host::{
     Acks, Admitted, Encoded, Outbox, Platform, Request, SendError, Senders, Start, serve,
@@ -15,16 +16,26 @@ use airhand_link::host::{
 use airhand_proto::SessionLane;
 use airhand_proto::handshake::{DeviceAction, SessionMode};
 use airhand_proto::session::{
-    ByeReason, DeviceActionStatus, HostHello, HostMsg, InputEvent, Notice, SystemAction,
+    ByeReason, DeviceActionStatus, HostHello, HostMsg, InputEvent, Notice, QualitySettings,
+    SystemAction,
 };
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
 use tracing::warn;
 
 use super::{Shared, audio, registration::Session, video};
 use airhand_link::host::Incoming;
+
+/// 等本机用户确认共享的最长时间。超过了就结束会话：一直挂着一个"等确认"的会话，
+/// 控制端会一直看到等待提示，而本机用户可能已经不在这个页面上了。
+pub(super) const SCREEN_SHARE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 等确认期间发给这个会话的提示。控制端按这个英文串显示"等对方在鸿蒙设备上确认"
+/// （`harmony/entry/src/main/ets/pages/Index.ets` 的 `updateNotice`）。
+const WAITING_FOR_CONFIRM: &str = "Waiting for screen sharing confirmation on the HarmonyOS device";
 
 pub(super) async fn run(inc: Incoming, local: Arc<Session>) -> Result<()> {
     let ip = inc.peer.ip;
@@ -86,6 +97,12 @@ struct Phone {
     broadcasts: Option<broadcast::Receiver<Encoded>>,
     /// 控制端确认了握手时在列表里显示的（[`Platform::confirmed`]）
     publish: Option<(std::net::IpAddr, Admitted)>,
+    /// 等本机用户确认共享：回答 `Some(true)` 才开始发画面，`Some(false)` 结束会话
+    decision: Option<watch::Receiver<Option<bool>>>,
+    /// 等确认的期限（见 [`SCREEN_SHARE_TIMEOUT`]）
+    deadline: Option<Instant>,
+    /// 确认之前不注册画面和声音，开始时的画质和要不要声音先留在这里
+    pending: Option<(QualitySettings, bool)>,
 }
 
 impl Phone {
@@ -104,7 +121,27 @@ impl Phone {
             audio: senders.audio,
             broadcasts: None,
             publish: None,
+            decision: None,
+            deadline: None,
+            pending: None,
         }
+    }
+
+    /// 本机用户同意了（或者本来就不需要确认）：按会话开始时要的画质注册画面、按需订阅声音。
+    fn begin_media(&mut self) {
+        let Some((settings, audio)) = self.pending.take() else {
+            return;
+        };
+        let id = self.local.id;
+        let video = self.video.clone();
+        let audio_tx = self.audio.clone();
+        let out = self.out.clone();
+        self.local.while_active(|sh| {
+            sh.video.set_settings(id, &video, settings);
+            if audio {
+                sh.audio.subscribe(id, audio_tx, out);
+            }
+        });
     }
 }
 
@@ -152,8 +189,16 @@ impl Acks for VideoAcks {
     }
 }
 
+/// 会话等到的、平台自己的事
+enum PhoneEvent {
+    /// 中转的广播（显示器、编码器、提示、剪贴板……）
+    Broadcast(Result<Encoded, broadcast::error::RecvError>),
+    /// 本机用户没同意共享，或者一直没人回答（[`SCREEN_SHARE_TIMEOUT`]）：发 Bye 正常结束
+    Declined,
+}
+
 impl Platform for Phone {
-    type Event = Result<Encoded, broadcast::error::RecvError>;
+    type Event = PhoneEvent;
 
     fn acks(&self) -> Arc<dyn Acks> {
         Arc::new(VideoAcks {
@@ -209,17 +254,32 @@ impl Platform for Phone {
                 })))?;
             }
         }
+        let local = self.local.clone();
+        let confirm = local.relay.shared.confirm_screen_share;
+        let id = local.id;
         anyhow::ensure!(
-            self.local.while_active(|sh| {
-                sh.video
-                    .set_settings(self.local.id, &self.video, start.settings);
-                if start.audio {
-                    sh.audio
-                        .subscribe(self.local.id, self.audio.clone(), self.out.clone());
+            local.while_active(|sh| {
+                if confirm {
+                    // 确认之前不发画面：画面只在注册了设置之后才会分发到这个会话。
+                    let (answer, rx) = watch::channel(None);
+                    self.decision = Some(rx);
+                    self.deadline = Some(Instant::now() + SCREEN_SHARE_TIMEOUT);
+                    self.pending = Some((start.settings, start.audio));
+                    sh.shares.lock().unwrap().insert(id, answer);
+                } else {
+                    sh.video.set_settings(id, &self.video, start.settings);
+                    if start.audio {
+                        sh.audio.subscribe(id, self.audio.clone(), self.out.clone());
+                    }
                 }
             }),
             "relay no longer active"
         );
+        if confirm {
+            self.out.send(&HostMsg::Notice(Some(Notice::CaptureFailed {
+                detail: WAITING_FOR_CONFIRM.into(),
+            })))?;
+        }
         Ok(())
     }
 
@@ -255,8 +315,13 @@ impl Platform for Phone {
                     .event(json!({ "type": "input", "events": events }));
             }
             Request::Settings(s) => {
-                self.local
-                    .while_active(|sh| sh.video.set_settings(id, &self.video, s));
+                // 还在等确认：只记下用户挑的画质，确认之后再注册
+                if let Some((settings, _)) = &mut self.pending {
+                    *settings = s;
+                } else {
+                    self.local
+                        .while_active(|sh| sh.video.set_settings(id, &self.video, s));
+                }
             }
             Request::Keyframe(Some((0, after))) => sh.video.request_keyframe(id, Some(after)),
             Request::Keyframe(None) => sh.video.request_keyframe(id, None),
@@ -281,11 +346,21 @@ impl Platform for Phone {
                 }
             }
             Request::Audio(true) => {
-                self.local.while_active(|sh| {
-                    sh.audio.subscribe(id, self.audio.clone(), self.out.clone())
-                });
+                if let Some((_, audio)) = &mut self.pending {
+                    *audio = true;
+                } else {
+                    self.local.while_active(|sh| {
+                        sh.audio.subscribe(id, self.audio.clone(), self.out.clone())
+                    });
+                }
             }
-            Request::Audio(false) => sh.audio.unsubscribe(id),
+            Request::Audio(false) => {
+                if let Some((_, audio)) = &mut self.pending {
+                    *audio = false;
+                } else {
+                    sh.audio.unsubscribe(id);
+                }
+            }
             // 手机不接控制端的麦克风：没有 Platform::mic，也不发 HostMsg::Mic，控制端不会显示麦克风
             Request::Mic(_) | Request::Camera(_) | Request::CameraFrame { .. } => {}
             // 手机被控端不提供防窥模式、独立扩展屏或虚拟显示器设置。
@@ -302,16 +377,38 @@ impl Platform for Phone {
         Ok(())
     }
 
+    /// 等确认期间先等本机用户的回答（或者超时）；确认之后才和平时一样等广播。
+    /// 这个等待必须能被随时取消（`serve` 会把它和控制端的消息放在 `select!` 里），
+    /// 所以接收端留在 `self` 上，不取出来。
     async fn next_event(&mut self) -> Self::Event {
-        match &mut self.broadcasts {
-            Some(rx) => rx.recv().await,
-            None => std::future::pending().await,
+        loop {
+            if let Some(decision) = self.decision.as_mut() {
+                let deadline = self.deadline.unwrap_or_else(Instant::now);
+                let mut approved = false;
+                tokio::select! {
+                    answer = decision.changed() => {
+                        approved = answer.is_ok() && *decision.borrow_and_update() == Some(true);
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+                self.decision = None;
+                self.deadline = None;
+                if approved {
+                    self.begin_media();
+                    continue;
+                }
+                return PhoneEvent::Declined;
+            }
+            return match self.broadcasts.as_mut() {
+                Some(rx) => PhoneEvent::Broadcast(rx.recv().await),
+                None => std::future::pending().await,
+            };
         }
     }
 
     async fn event(&mut self, event: Self::Event) -> Result<Option<ByeReason>> {
         match event {
-            Ok(msg) => {
+            PhoneEvent::Broadcast(Ok(msg)) => {
                 let lane = msg.lane();
                 // 手机的广播中只有剪贴板走大块通道。
                 if (self.view_only || *self.local.relay.shared.view_only.borrow())
@@ -328,11 +425,15 @@ impl Platform for Phone {
                     Err(e) => return Err(e.into()),
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(n)) => {
+            PhoneEvent::Broadcast(Err(broadcast::error::RecvError::Lagged(n))) => {
                 warn!(session_id = self.local.id, n, "missed broadcast messages");
             }
             // 会话持有中转的广播发送端。
-            Err(broadcast::error::RecvError::Closed) => bail!("the broadcast channel closed"),
+            PhoneEvent::Broadcast(Err(broadcast::error::RecvError::Closed)) => {
+                bail!("the broadcast channel closed")
+            }
+            // 本机用户没同意（或者没回答）：发 Bye 结束，控制端不会自动重连
+            PhoneEvent::Declined => return Ok(Some(ByeReason::Kicked)),
         }
         Ok(None)
     }
@@ -348,8 +449,12 @@ impl Platform for Phone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{Host, tests::test_session};
+    use crate::host::{
+        Host,
+        tests::{test_confirming_session, test_session},
+    };
     use airhand_link::host::queue;
+    use airhand_proto::session::Codec;
     use std::time::Duration;
 
     #[test]
@@ -511,9 +616,9 @@ mod tests {
         phone.confirmed();
         assert!(lists(&host).is_empty());
         phone
-            .event(Ok(Outbox::encode(&HostMsg::Clipboard {
+            .event(PhoneEvent::Broadcast(Ok(Outbox::encode(&HostMsg::Clipboard {
                 text: "hi".into(),
-            })))
+            }))))
             .await
             .unwrap();
         assert!(bulk.try_recv().is_none());
@@ -526,5 +631,96 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&event).unwrap();
             assert_ne!(v["type"], "input");
         }
+    }
+
+    /// 要求确认的被控端：确认之前一条画面都收不到，同意之后才开始收；拒绝就让会话发 Bye 结束。
+    #[tokio::test]
+    async fn screen_sharing_waits_for_the_local_user() {
+        let (host, local) = test_confirming_session();
+        let (video_tx, mut video_rx) = mpsc::channel(video::QUEUE);
+        let (audio_tx, _audio_rx) = mpsc::channel(audio::QUEUE);
+        let (out, mut control, _bulk) = queue::channel();
+        let mut phone = Phone::new(
+            local.clone(),
+            Senders {
+                out,
+                video: vec![video_tx],
+                audio: audio_tx,
+                files: None,
+            },
+            // 鸿蒙被控端是仅观看：这样 start 只会发"等确认"那一条提示
+            true,
+        );
+        phone
+            .start(Start {
+                settings: Default::default(),
+                audio: true,
+                view: Vec::new(),
+                privacy: false,
+            })
+            .await
+            .unwrap();
+        // 控制端先收到 Hello，再收到一条"等本机确认"的提示（走控制通道，不进被控端的事件队列）
+        assert!(control.try_recv().is_some(), "先有 Hello");
+        let waiting = control.try_recv().expect("控制端要先收到等待确认的提示");
+        assert!(
+            String::from_utf8_lossy(&waiting)
+                .contains("Waiting for screen sharing confirmation on the HarmonyOS device"),
+            "等待提示里要带鸿蒙端按它显示的那句话"
+        );
+        assert!(control.try_recv().is_none());
+
+        // 确认之前：画面分发不给这个会话
+        host.shared
+            .video
+            .push(&[0; 64], true, false, 0, Codec::H264, 8, 8);
+        assert!(video_rx.try_recv().is_err());
+
+        // 本机用户点了"共享"（`Op::ScreenShareDecision` 经 `Host::decide_share` 走到这里；
+        // 假的中转没有登记进 `Host::registrations`，所以直接回答这个会话）
+        local.relay.decide_share(local.id, true).unwrap();
+        local
+            .relay
+            .broadcast
+            .send(Outbox::encode(&HostMsg::Notice(None)))
+            .unwrap();
+        // 醒来时先注册画面，再把这条广播交出来
+        assert!(matches!(
+            phone.next_event().await,
+            PhoneEvent::Broadcast(Ok(_))
+        ));
+        host.shared
+            .video
+            .push(&[0; 64], true, false, 0, Codec::H264, 8, 8);
+        assert!(video_rx.try_recv().is_ok());
+
+        // 另一个会话被拒绝：发 Bye 结束，控制端不会自动重连
+        let (_other_host, other) = test_confirming_session();
+        let (video_tx, _video_rx) = mpsc::channel(video::QUEUE);
+        let (audio_tx, _audio_rx) = mpsc::channel(audio::QUEUE);
+        let (out, _control, _bulk) = queue::channel();
+        let mut phone = Phone::new(
+            other.clone(),
+            Senders {
+                out,
+                video: vec![video_tx],
+                audio: audio_tx,
+                files: None,
+            },
+            false,
+        );
+        phone
+            .start(Start {
+                settings: Default::default(),
+                audio: false,
+                view: Vec::new(),
+                privacy: false,
+            })
+            .await
+            .unwrap();
+        other.relay.decide_share(other.id, false).unwrap();
+        let event = phone.next_event().await;
+        assert!(matches!(event, PhoneEvent::Declined));
+        assert_eq!(phone.event(event).await.unwrap(), Some(ByeReason::Kicked));
     }
 }

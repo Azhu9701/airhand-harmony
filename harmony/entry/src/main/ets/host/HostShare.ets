@@ -1,6 +1,7 @@
 import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo, screenLock } from '@kit.BasicServicesKit';
 import { display } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import airhand from 'libairhand.so';
 import { RelayConfig } from '../pages/RelayConfig';
 import { HostCredentials, HostCredentialStore, HostPairing, HostPeer, HostRegistration,
@@ -25,19 +26,30 @@ interface HostDisplay {
   primary: boolean;
 }
 
-interface HostConfig {
+/// 一个"共享入口"：往这台中继共享时用的全部本机状态（新版被控端的每个 `relays` 项）。
+interface HostRelayActivation {
   server: string;
+  token: string;
+  lanPort: null;
   fingerprint: string;
+  trust: null;
+  identity: string | null;
+  reclaim: HostRegistration | null;
+  pairing: HostPairing | null;
+}
+
+interface HostConfig {
+  relays: HostRelayActivation[];
   name: string;
   os: string;
   version: string;
   displays: HostDisplay[];
   codecs: string[];
   input: boolean;
+  viewOnly: boolean;
+  touch: boolean;
+  actions: string[];
   confirmScreenShare: boolean;
-  identity?: string;
-  reclaim?: HostRegistration;
-  pairing?: HostPairing;
 }
 
 interface CaptureEvent {
@@ -57,6 +69,8 @@ interface HostEvent {
   code?: number;
   secret?: string;
   key?: string;
+  server?: string;
+  token?: string;
   state?: HostEventState;
   list?: ConnectedController[];
 }
@@ -89,6 +103,9 @@ export class HostShare {
   private viewerId: string = '';
   private host: number = 0;
   private capture: number = 0;
+  /// 正在共享的这台中继和它的本机标识：新版被控端的操作都要指明是哪一台
+  private server: string = '';
+  private token: string = '';
   private timer: number = -1;
   private deadline: number = 0;
   private foreground: boolean = true;
@@ -121,10 +138,26 @@ export class HostShare {
       const bundle = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       this.credentialStore = new HostCredentialStore(this.filesDir, relay);
       this.credentials = this.credentialStore.load();
-      const config: HostConfig = { server: relay.server, fingerprint: relay.fingerprint, name: 'Airhand 鸿蒙手机',
-        os: 'HarmonyOS', version: bundle.versionName, displays: this.displays(this.getScreen()), codecs: ['h264'],
-        input: false, confirmScreenShare: true, identity: this.credentials.identity,
-        reclaim: this.credentials.reclaim, pairing: this.credentials.pairing };
+      let token = this.credentials.token;
+      if (!token) {
+        token = util.generateRandomUUID(true).replace(/-/g, '');
+        this.credentials.token = token;
+        // 存不下也能共用这一次，下次会换一个标识重新登记
+        this.credentialStore.save(this.credentials);
+      }
+      this.server = relay.server;
+      this.token = token;
+      const config: HostConfig = {
+        relays: [{
+          server: relay.server, token: this.token, lanPort: null, fingerprint: relay.fingerprint, trust: null,
+          identity: this.credentials.identity ?? null, reclaim: this.credentials.reclaim ?? null,
+          pairing: this.credentials.pairing ?? null
+        }],
+        name: 'Airhand 鸿蒙手机', os: 'HarmonyOS', version: bundle.versionName,
+        displays: this.displays(this.getScreen()), codecs: ['h264'],
+        // 鸿蒙手机只被看，不给控制端注入输入
+        input: false, viewOnly: true, touch: false, actions: [], confirmScreenShare: true
+      };
       this.host = airhand.hostStart(JSON.stringify(config));
       if (this.host <= 0) {
         throw new Error('could not register host');
@@ -198,6 +231,8 @@ export class HostShare {
     }
     this.credentialStore = undefined;
     this.credentials = {};
+    this.server = '';
+    this.token = '';
     this.status = idleHostShareStatus();
     this.status.message = message;
     this.publish();
@@ -208,7 +243,9 @@ export class HostShare {
       return;
     }
     try {
-      airhand.hostCall(this.host, JSON.stringify({ op: 'newPairingCode' }));
+      airhand.hostCall(this.host, JSON.stringify({
+        op: 'newPairingCode', server: this.server, token: this.token
+      }));
     } catch {
       this.status.message = '配对码更新失败，请重试。';
       this.publish();
@@ -236,7 +273,9 @@ export class HostShare {
   }
 
   private decide(id: string, allow: boolean): void {
-    airhand.hostCall(this.host, JSON.stringify({ op: 'screenShareDecision', sessionId: id, allow: allow }));
+    airhand.hostCall(this.host, JSON.stringify({
+      op: 'screenShareDecision', server: this.server, token: this.token, sessionId: id, allow: allow
+    }));
   }
 
   private getScreen(): ScreenGeometry {

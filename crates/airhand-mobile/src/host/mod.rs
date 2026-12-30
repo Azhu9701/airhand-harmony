@@ -47,6 +47,11 @@ pub struct HostConfig {
     pub actions: Vec<SystemAction>,
     #[serde(default = "default_platform")]
     pub platform: Platform,
+    /// 每次连接都要本机用户确认之后才共享画面（鸿蒙手机：系统采集窗口之前还要点一次
+    /// "共享"）。确认之前会话能连上、能配对、能发输入事件，但收不到画面和声音。
+    /// 只在手机被控端上用；被控端的界面负责弹这个确认（见 `Op::ScreenShareDecision`）。
+    #[serde(default)]
+    pub confirm_screen_share: bool,
 }
 
 fn default_platform() -> Platform {
@@ -91,6 +96,14 @@ pub enum Op {
     },
     Permissions {
         input: bool,
+    },
+    /// 本机用户回答了"要不要把屏幕给这个会话看"。
+    /// `allow` 为 false、或者一直没人回答（见 `session::SCREEN_SHARE_TIMEOUT`）都会结束会话。
+    ScreenShareDecision {
+        server: String,
+        token: String,
+        session_id: String,
+        allow: bool,
     },
     ViewOnly {
         on: bool,
@@ -143,6 +156,11 @@ struct Shared {
     video: video::VideoHub,
     audio: audio::AudioHub,
     view_only: watch::Sender<bool>,
+    /// 见 `HostConfig::confirm_screen_share`
+    confirm_screen_share: bool,
+    /// 已经进来、还在等本机用户确认的会话（编号 → 回答它的通道）。
+    /// 会话从自己的接收端等；这里留着发送端，`Op::ScreenShareDecision` 用它回答。
+    shares: Mutex<HashMap<u64, watch::Sender<Option<bool>>>>,
 }
 
 pub struct Host {
@@ -180,6 +198,8 @@ impl Host {
             audio: audio::AudioHub::new(events.clone()),
             events,
             view_only: watch::Sender::new(cfg.view_only || ios),
+            confirm_screen_share: cfg.confirm_screen_share,
+            shares: Mutex::default(),
         });
         let host = Arc::new(Self {
             shared,
@@ -205,6 +225,8 @@ impl Host {
     pub fn stop(&self) {
         let mut active = self.registrations.lock().unwrap();
         self.shared.events.close();
+        // 等确认的会话跟着一起没了：谁也不再回答它们
+        self.shared.shares.lock().unwrap().clear();
         active.clear();
     }
 
@@ -240,6 +262,17 @@ impl Host {
             .context("stale host registration")?;
         run(reg);
         Ok(())
+    }
+
+    /// 本机用户回答了"要不要给他看屏幕"：会话编号是全局唯一的，但仍然只认它所在的那个中转。
+    fn decide_share(&self, server: &str, token: &str, session: &str, allow: bool) -> Result<()> {
+        let id: u64 = session.parse().context("invalid session id")?;
+        let active = self.registrations.lock().unwrap();
+        let reg = active
+            .get(server)
+            .filter(|r| r.matches(token))
+            .context("stale host registration")?;
+        reg.relay.decide_share(id, allow)
     }
 
     fn broadcast(&self, msg: HostMsg) {
@@ -300,6 +333,12 @@ impl Host {
             Op::NewPairingCode { server, token } => {
                 self.target(&server, &token, |r| r.relay.pairing.new_code())?
             }
+            Op::ScreenShareDecision {
+                server,
+                token,
+                session_id,
+                allow,
+            } => self.decide_share(&server, &token, &session_id, allow)?,
             Op::ForgetPaired { server, token } => {
                 self.target(&server, &token, |r| r.relay.pairing.forget())?
             }
