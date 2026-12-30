@@ -1,0 +1,20 @@
+declare const airhand: {
+  start(configJSON: string): number;
+  stop(handle: number): void;
+  call(handle: number, json: string): Promise<string>;
+  pollEvent(handle: number): string | undefined;
+  attach(handle: number, sid: number, surfaceId: string): boolean;
+  detach(handle: number): void;
+  pollSessionEvent(handle: number): string | undefined;
+  sendInput(handle: number, json: string): void;
+  setAudio(handle: number, enabled: boolean): void;
+  hostStart(config: string): number;
+  hostPoll(handle: number): string | undefined;
+  hostCall(handle: number, command: string): void;
+  hostStop(handle: number): void;
+  hostCaptureStart(width: number, height: number): number;
+  hostCapturePoll(capture: number): string | undefined;
+  hostCaptureBind(capture: number, host: number): void;
+  hostCaptureStop(capture: number): void;
+};
+export default airhand;

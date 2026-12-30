@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "Airhand for HarmonyOS"
+    },
+    {
+      "name": "microphone_permission_reason",
+      "value": "按住麦克风时在此设备上识别语音，将文字输入远程编辑器"
+    }
+  ]
+}
