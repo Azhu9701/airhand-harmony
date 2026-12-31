@@ -64,11 +64,33 @@ GIT_CONFIG_GLOBAL=/dev/null CARGO_NET_GIT_FETCH_WITH_CLI=true \
 `crates/airhand-mobile/src/host/session.rs` 的 `screen_sharing_waits_for_the_local_user` 是这条
 路径的测试（确认之前收不到画面、同意之后开始收、拒绝时发 Bye）。
 
+### 已做（RIV 无损桌面）
+
+上游默认编码是 `Codec::Riv`（编号 4）：外层是无损桌面（只发变化的区域），视频层单独协商。手机端
+不需要视频层也能看，所以鸿蒙端声明 `rivVideoMask: 0`（空集 = 只要无损桌面），换来文字在任何分辨率
+下都清晰，而且不用 HEVC/AV1 解码器。
+
+* `harmony/entry/src/main/cpp/riv_renderer.{h,cpp}`：EGL + GLES3 建在同一个 XComponent Surface 上，
+  一张 `w×h` RGBA 纹理，每帧只用 `glTexSubImage2D` 上传 `update[0..4]` 那块脏矩形，然后整屏画一次
+  四边形（`GL_NEAREST`，放大不糊）。`mask = 0`，遇到视频层就当失败处理。
+* `napi_init.cpp` 的 `RunMedia`：按包头第 2 字节分派——4 走 RIV，0/1 走原来的 `VideoDecoder`；两代
+  之间的过滤、`ack`、要关键帧（RIV 里是"刷新"）都共用。连续 3 帧画不出来就推一条
+  `{"type":"rivFailed"}` 事件并销毁 GL 上下文，让界面退回 H.264。
+* `Index.ets`：预设编码改成 `riv` + `rivVideoMask: 0`；收到 `rivFailed` 就把 `video_codec` 记成
+  `h264`（存进设置，下次不再先试一遍）并发一次 `settings`。
+* `crates/airhand-mobile/tests/harmony_riv.rs`：用真的 RIV 编码器生成流，钉住鸿蒙端依赖的三条契约
+  ——`mask = 0` 能解、`pixels` 长度正好是脏矩形面积 ×4 且矩形落在画布内、没变化不发帧、新会话的
+  刷新帧能让解码器重新开始。
+
+**没在真机上验证的是 GL 这一半**（EGL 建面、纹理上传、呈现）：本机只能做到 OHOS NDK
+`clang++ -fsyntax-only` 通过。真机上如果黑屏，看 `AirhandRiv` 这个 hilog tag；连续 3 帧失败会自动
+退回 H.264，所以最坏情况是画质降级、不是连不上。
+
 ### 没做
 
-1. **RIV**：上游默认编码已经是 `Codec::Riv`（编号 4），移动端自动顺序 RIV → AV1 → HEVC → H.264。
-   我们显式请求 `h264`，并且 `video_decoder.cpp` 会拒掉编号 > 1 的包，所以现在能跑但要靠被控端
-   回退。要"文字清晰"就得接 `ah_riv_new` / `ah_riv_decode` 做双层合成。
+1. **RIV 的视频层**：现在只要无损桌面。运动画面（视频、滚动）靠无损桌面会占更多带宽，要更好的
+   帧率就得把视频层接进来（`mask` 声明 HEVC/AV1、`update[10..12]` 交给 `OH_VideoDecoder`，再合成
+   到纹理上）。
 2. **P1 功能**：设备在线状态（`watchDevices`）、传输分辨率 Auto/Native 分离、多中继、剪贴板文件、
    修饰键/快捷键面板。
 3. **桌面侧鸿蒙集成**：`harmony_usb.rs`（hdc 手势）、`local_host.rs`、前端 `LocalHostPanel` 原来

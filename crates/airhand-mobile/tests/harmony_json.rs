@@ -7,10 +7,10 @@
 //! 事件方向只有 `Serialize`，所以反过来检查字段名和形状（界面按这些名字取值）。
 
 use airhand_link::Problem;
-use airhand_link::controller::SessionEvent;
+use airhand_link::controller::{Command, SessionEvent};
 use airhand_mobile::ctl::Cmd;
 use airhand_mobile::host::{HostConfig, Op};
-use airhand_proto::session::{DisplayInfo, DisplayStream};
+use airhand_proto::session::{Codec, DisplayInfo, DisplayStream};
 use serde_json::json;
 
 fn accepted(json: &str) -> Cmd {
@@ -85,6 +85,20 @@ fn session_commands_match_the_core() {
         r#"{"cmd":"input","sid":1,"events":[{"type":"mouseMove","x":0.5,"y":0.5},{"type":"wheel","dx":-120,"dy":120},{"type":"touch","id":1,"phase":"down","x":0.2,"y":0.2},{"type":"releaseAll"}]}"#,
     ] {
         accepted(json);
+    }
+}
+
+/// 鸿蒙端默认请求 RIV，并声明自己只解无损桌面（`rivVideoMask: 0`）：被控端就只发变化的
+/// 桌面区域，不用视频层，本机也就不需要 HEVC/AV1 解码器。
+#[test]
+fn riv_settings_ask_for_lossless_only() {
+    let json = r#"{"cmd":"settings","sid":1,"settings":{"fps":60,"bitrateKbps":6500,"maxShort":1080,"adaptive":true,"codec":"riv","drawCursor":false,"rivVideoMask":0}}"#;
+    match accepted(json) {
+        Cmd::Session(Command::Settings { settings, .. }) => {
+            assert_eq!(settings.codec, Codec::Riv);
+            assert_eq!(settings.riv_video_mask, 0, "空集：只要无损桌面");
+        }
+        _ => panic!("settings 命令没有解析成 Command::Settings"),
     }
 }
 

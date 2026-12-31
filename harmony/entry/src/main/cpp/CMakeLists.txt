@@ -42,6 +42,7 @@ add_library(airhand SHARED
     napi_init.cpp
     video_decoder.cpp
     audio_renderer.cpp
+    riv_renderer.cpp
     host_bridge.cpp
     host_capture.cpp)
 add_dependencies(airhand airhand_core)
@@ -59,4 +60,6 @@ target_link_libraries(airhand PRIVATE
     libnative_media_codecbase.so
     libnative_media_core.so
     libnative_window.so
+    EGL
+    GLESv3
     libhilog_ndk.z.so)

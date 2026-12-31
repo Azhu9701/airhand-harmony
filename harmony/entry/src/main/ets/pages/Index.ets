@@ -135,6 +135,8 @@ interface QualitySettings {
   adaptive: boolean;
   codec: string;
   drawCursor: boolean;
+  /// 本机参与的 RIV 视频层（`1 << video_id`）：0 表示只要无损桌面
+  rivVideoMask: number;
 }
 
 interface VideoPreset {
@@ -144,10 +146,10 @@ interface VideoPreset {
 }
 
 const VIDEO_PRESETS: VideoPreset[] = [
-  { id: 'low', title: '省流', settings: { fps: 30, bitrateKbps: 1500, maxShort: 720, adaptive: true, codec: 'h264', drawCursor: true } },
-  { id: 'balanced', title: '均衡', settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: 'h264', drawCursor: true } },
-  { id: 'smooth', title: '流畅', settings: { fps: 60, bitrateKbps: 6500, maxShort: 1080, adaptive: true, codec: 'h264', drawCursor: true } },
-  { id: 'sharp', title: '清晰', settings: { fps: 30, bitrateKbps: 8500, maxShort: 1440, adaptive: true, codec: 'h264', drawCursor: true } }
+  { id: 'low', title: '省流', settings: { fps: 30, bitrateKbps: 1500, maxShort: 720, adaptive: true, codec: 'riv', drawCursor: true, rivVideoMask: 0 } },
+  { id: 'balanced', title: '均衡', settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: 'riv', drawCursor: true, rivVideoMask: 0 } },
+  { id: 'smooth', title: '流畅', settings: { fps: 60, bitrateKbps: 6500, maxShort: 1080, adaptive: true, codec: 'riv', drawCursor: true, rivVideoMask: 0 } },
+  { id: 'sharp', title: '清晰', settings: { fps: 30, bitrateKbps: 8500, maxShort: 1440, adaptive: true, codec: 'riv', drawCursor: true, rivVideoMask: 0 } }
 ];
 
 interface RemoteDisplay {
@@ -289,6 +291,8 @@ struct Index {
   @State private currentGeneration: number = 0;
   @State private pendingDisplay: number = -1;
   @State private videoPreset: string = 'balanced';
+  /// 外层编码：默认 RIV（无损桌面，文字清晰）；这台设备画不出 RIV 时退回 H.264
+  @State private videoCodec: string = 'riv';
   @State private pictureProblem: string = '';
   @State private qualityPending: boolean = false;
   @State private captureNotice: string = '';
@@ -395,6 +399,10 @@ struct Index {
         const savedPreset = this.readSetting('video_preset');
         if (VIDEO_PRESETS.some((preset: VideoPreset) => preset.id === savedPreset)) {
           this.videoPreset = savedPreset;
+        }
+        const savedCodec = this.readSetting('video_codec');
+        if (savedCodec === 'h264' || savedCodec === 'riv') {
+          this.videoCodec = savedCodec;
         }
       } else {
         this.storageProblem = '设备记录暂时无法保存';
@@ -1328,6 +1336,10 @@ struct Index {
       case 'notice':
         this.updateNotice(event.notice);
         break;
+      case 'rivFailed':
+        // 原生层画不出 RIV（GL 上下文或纹理出错）：这台设备改用 H.264
+        this.fallbackCodec();
+        break;
       case 'closed': {
         const code = this.activeCode;
         const soundEnabled = this.soundEnabled;
@@ -1360,7 +1372,29 @@ struct Index {
   private remoteQuality(preset: VideoPreset, directTouch: boolean): QualitySettings {
     const settings = preset.settings;
     return { fps: settings.fps, bitrateKbps: settings.bitrateKbps, maxShort: settings.maxShort,
-      adaptive: settings.adaptive, codec: settings.codec, drawCursor: !directTouch };
+      adaptive: settings.adaptive, codec: this.videoCodec, drawCursor: !directTouch,
+      rivVideoMask: settings.rivVideoMask };
+  }
+
+  /// 原生层画不出无损桌面：改用 H.264 并记住，下次连接不再先试一遍。
+  private fallbackCodec(): void {
+    if (this.videoCodec === 'h264') {
+      return;
+    }
+    this.videoCodec = 'h264';
+    this.pictureProblem = '这台设备无法显示无损画面，已改用 H.264';
+    try {
+      this.store?.putSync('video_codec', this.videoCodec);
+      this.flushSettings();
+    } catch {
+      this.storageProblem = '画质设置暂时无法保存';
+    }
+    const sid = this.sid;
+    if (this.phase !== 'live' || sid === 0) {
+      return;
+    }
+    this.pictureCommand(JSON.stringify({ cmd: 'settings', sid: sid,
+      settings: this.remoteQuality(this.selectedPreset(), this.direct) }));
   }
 
   private async changePreset(preset: VideoPreset): Promise<void> {

@@ -17,6 +17,7 @@
 #include "audio_renderer.h"
 #include "host_bridge.h"
 #include "host_capture.h"
+#include "riv_renderer.h"
 #include "video_decoder.h"
 
 namespace {
@@ -33,6 +34,10 @@ std::string Take(char* value) {
 // 头长度在第 3 个字节里，负载从那里开始；本版本认识的扩展只有"归属代次"（类型 2，u32 LE）。
 constexpr size_t MEDIA_HEADER_LEN = 24;
 constexpr uint8_t MEDIA_EXT_GENERATION = 2;
+/// `airhand_proto::session::Codec::Riv`（编号 4）：外层是无损桌面，视频层按掩码协商
+constexpr uint8_t CODEC_RIV = 4;
+/// 连续这么多帧画不出来就退回 H.264
+constexpr int RIV_FAILURE_LIMIT = 3;
 
 /// 从画面包头里取归属代次。头长不合规、或者扩展被截断时返回 false（这个包要丢掉）。
 bool PacketGeneration(const uint8_t* packet, size_t size, uint32_t* generation) {
@@ -148,6 +153,9 @@ private:
     void RunMedia(uint32_t sid, uint64_t surfaceId, uint32_t generation) {
         using Clock = std::chrono::steady_clock;
         VideoDecoder decoder(surfaceId);
+        std::unique_ptr<RivRenderer> riv;
+        int rivFailures = 0;
+        bool rivDisabled = false;
         std::unique_ptr<AudioRenderer> audio;
         const auto keyframe = "{\"cmd\":\"keyframe\",\"sid\":" + std::to_string(sid) + "}";
         auto lastRequest = Clock::now();
@@ -173,15 +181,40 @@ private:
                 audio->submit(data, size);
             } else if (size >= MEDIA_HEADER_LEN && data[0] == 1 && data[12] == 0) {
                 uint32_t packetGeneration = 0;
+                const uint32_t seq = static_cast<uint32_t>(data[4]) |
+                    (static_cast<uint32_t>(data[5]) << 8) |
+                    (static_cast<uint32_t>(data[6]) << 16) |
+                    (static_cast<uint32_t>(data[7]) << 24);
                 if (!PacketGeneration(data, size, &packetGeneration)) {
                     // 头都不合规：丢掉，别让解码器去猜。
                 } else if (packetGeneration != generation) {
                     // 换源之前那一代的帧：既不解也不确认，等新代次的关键帧。
+                } else if (data[2] == CODEC_RIV) {
+                    // RIV：无损桌面（只在有变化的地方重画），视频层按掩码协商，本机不参与
+                    const size_t header = data[3];
+                    const uint16_t width = static_cast<uint16_t>(data[8] | (data[9] << 8));
+                    const uint16_t height = static_cast<uint16_t>(data[10] | (data[11] << 8));
+                    if (!rivDisabled && !riv) riv = std::make_unique<RivRenderer>(surfaceId);
+                    const bool drawn = !rivDisabled && riv &&
+                        riv->Submit(data + header, size - header, (data[1] & 1) != 0, width, height);
+                    if (drawn) {
+                        rivFailures = 0;
+                        ah_ctl_ack(handle_, sid, seq);
+                    } else if (!rivDisabled) {
+                        // 这条路径画不出来（GL 上下文、纹理或包本身）：要刷新，连着几次就退回 H.264
+                        if (Clock::now() - lastRequest >= std::chrono::milliseconds(350)) {
+                            Call(keyframe);
+                            lastRequest = Clock::now();
+                        }
+                        if (++rivFailures >= RIV_FAILURE_LIMIT) {
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0xD002, "AirhandVideo",
+                                "RIV unavailable, falling back to H.264");
+                            rivDisabled = true;
+                            riv.reset();
+                            PushEvent(R"({"type":"rivFailed"})");
+                        }
+                    }
                 } else if (decoder.submit(data, size)) {
-                    const uint32_t seq = static_cast<uint32_t>(data[4]) |
-                        (static_cast<uint32_t>(data[5]) << 8) |
-                        (static_cast<uint32_t>(data[6]) << 16) |
-                        (static_cast<uint32_t>(data[7]) << 24);
                     ah_ctl_ack(handle_, sid, seq);
                 } else if (Clock::now() - lastRequest >= std::chrono::milliseconds(350)) {
                     Call(keyframe);
