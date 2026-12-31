@@ -91,11 +91,40 @@ GIT_CONFIG_GLOBAL=/dev/null CARGO_NET_GIT_FETCH_WITH_CLI=true \
 1. **RIV 的视频层**：现在只要无损桌面。运动画面（视频、滚动）靠无损桌面会占更多带宽，要更好的
    帧率就得把视频层接进来（`mask` 声明 HEVC/AV1、`update[10..12]` 交给 `OH_VideoDecoder`，再合成
    到纹理上）。
-2. **P1 功能**：设备在线状态（`watchDevices`）、传输分辨率 Auto/Native 分离、多中继、剪贴板文件、
-   修饰键/快捷键面板。
+2. **P1 功能**：多中继（同时往几台中继共享/保存多台服务器）、剪贴板文件（`ah_files_*`/`remoteFiles`）、
+   修饰键与快捷键面板、远程终端（`ah_screen_*`）、局域网扫码直连、手柄。
 3. **桌面侧鸿蒙集成**：`harmony_usb.rs`（hdc 手势）、`local_host.rs`、前端 `LocalHostPanel` 原来
    落在旧 Tauri `client/` 上，上游已把 `client/` 删掉换成 `desktop/`。要迁到
    `desktop/host/src/harmony_usb.rs`（去掉 tauri 依赖）+ `desktop/src/`（GPUI 重画面板）。
+
+### 已做（P1 里先做的两项）
+
+* **设备在线状态**：连上中继（以及设备列表变化）之后发
+  `{"cmd":"watchDevices","generation":N,"devices":[{code,resume}]}`，只带**存着重连凭证**的设备
+  ——核心要求 16 字节，没有凭证的设备问不出来；收 `{"type":"devicePresence","generation","online",
+  "offline"}` 快照，只认最近一次的 `generation`，中继断开就清空（不拿旧快照说谁在线）。设备卡片
+  的圆点和文字显示 在线/离线/已配对。
+* **传输分辨率 Auto / Native**：`resolution_mode` 存在设置里。`auto` 按画面在手机上占的物理像素
+  （`短边 vp × densityPixels × 缩放`，240–4096）算 `StreamView.maxShort`，`native` 是 0（不限，
+  同时把画质设置里的 `maxShort` 也设成 0）。画面大小变化（旋转、折叠、分屏）、缩放变化、换显示器
+  之后 400 ms 稳定再发一次 `view`；被控端和画质设置里的上限取较严的。
+
+## 真机/本机构建验证的命令
+
+本机有 DevEco 时，这两步能把 ArkTS 和 native 都真编一遍（比 `-fsyntax-only` 强得多）：
+
+```sh
+cd harmony
+cp build-profile.example.json5 build-profile.json5   # 首次；签名在 DevEco 里配
+export PATH=/Applications/DevEco-Studio.app/Contents/tools/node/bin:$PATH
+export DEVECO_SDK_HOME=/Applications/DevEco-Studio.app/Contents/sdk
+/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm install --all   # 链上 libairhand.so 的类型
+/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw --mode module \
+    -p module=entry@default -p product=default assembleHap --no-daemon
+```
+
+不跑 `ohpm install --all` 的话 `entry/oh_modules/libairhand.so` 这个软链不存在，`airhand` 就退化成
+`any`，编译器会报一堆 `arkts-no-any-unknown`（看起来像语法错，其实是类型没链上）。
 
 ## 上游结构变更的跟进清单
 

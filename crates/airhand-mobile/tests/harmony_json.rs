@@ -102,6 +102,22 @@ fn riv_settings_ask_for_lossless_only() {
     }
 }
 
+/// 设备列表的在线状态：`watchDevices` 要带每台设备上次连接拿到的重连凭证（16 字节），
+/// 回执是 `{"type":"devicePresence","generation":N,"online":[码],"offline":[码]}`。
+#[test]
+fn presence_subscription_matches_the_core() {
+    accepted(
+        r#"{"cmd":"watchDevices","generation":3,"devices":[{"code":123456,"resume":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}]}"#,
+    );
+    // 没有重连凭证的设备问不出状态：核心要求 16 字节，`null` 会被拒（界面就别发）
+    assert!(
+        serde_json::from_str::<Cmd>(
+            r#"{"cmd":"watchDevices","generation":3,"devices":[{"code":123456,"resume":null}]}"#
+        )
+        .is_err()
+    );
+}
+
 // ── 事件：界面按这些字段名取值 ─────────────────────────────────────────────
 
 #[test]

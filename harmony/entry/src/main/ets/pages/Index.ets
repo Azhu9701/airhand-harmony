@@ -3,7 +3,7 @@ import { preferences } from '@kit.ArkData';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { KeyCode } from '@kit.InputKit';
-import { KeyboardAvoidMode as IMEAvoidMode, LengthMetrics, window } from '@kit.ArkUI';
+import { display as displayManager, KeyboardAvoidMode as IMEAvoidMode, LengthMetrics, window } from '@kit.ArkUI';
 import airhand from 'libairhand.so';
 import { FoldCrease, setAirhandSessionLive } from '../entryability/EntryAbility';
 import { HostShare, HostShareStatus, idleHostShareStatus } from '../host/HostShare';
@@ -99,6 +99,9 @@ interface ServiceEvent {
   state?: RelayState;
   key?: string;
   code?: number;
+  generation?: number;
+  online?: number[];
+  offline?: number[];
 }
 
 interface PendingRelay {
@@ -123,6 +126,25 @@ interface SavedDevice {
   directTouch: boolean;
 }
 
+/// `watchDevices` 的一项：控制码 + 上次连接拿到的重连凭证（没有凭证就问不出状态）
+interface WatchedDevice {
+  code: number;
+  resume: number[];
+}
+
+/// 握手必须明确说这是哪种会话（`SessionMode`，见 `airhand-proto` 的 handshake）
+interface SessionMode {
+  kind: string;
+}
+
+const DESKTOP_MODE: SessionMode = { kind: 'desktop' };
+
+/// 一路画面看哪个显示器、短边上限多少（`StreamView`；0 = 不限）
+interface StreamView {
+  display: number;
+  maxShort: number;
+}
+
 interface SessionInfo extends HostRecord {
   sid: number;
   safety: string;
@@ -144,6 +166,16 @@ interface VideoPreset {
   title: string;
   settings: QualitySettings;
 }
+
+interface ResolutionChoice {
+  id: string;
+  title: string;
+}
+
+const RESOLUTION_CHOICES: ResolutionChoice[] = [
+  { id: 'auto', title: '适应屏幕' },
+  { id: 'native', title: '原画' }
+];
 
 const VIDEO_PRESETS: VideoPreset[] = [
   { id: 'low', title: '省流', settings: { fps: 30, bitrateKbps: 1500, maxShort: 720, adaptive: true, codec: 'riv', drawCursor: true, rivVideoMask: 0 } },
@@ -263,6 +295,9 @@ struct Index {
   @State private problem: string = '';
   @State private storageProblem: string = '';
   @State private devices: SavedDevice[] = [];
+  /// 已保存设备的在线状态（`devicePresence` 快照）：两个列表里都没有的是"不知道"
+  @State private onlineCodes: string[] = [];
+  @State private offlineCodes: string[] = [];
   @State private manageDevices: boolean = false;
   @State private forgetCode: string = '';
   @State private changedHostCode: string = '';
@@ -293,6 +328,8 @@ struct Index {
   @State private videoPreset: string = 'balanced';
   /// 外层编码：默认 RIV（无损桌面，文字清晰）；这台设备画不出 RIV 时退回 H.264
   @State private videoCodec: string = 'riv';
+  /// 传输分辨率：`auto` 按画面在手机上的物理像素要，`native` 不受限（原画）
+  @State private resolutionMode: string = 'auto';
   @State private pictureProblem: string = '';
   @State private qualityPending: boolean = false;
   @State private captureNotice: string = '';
@@ -350,6 +387,13 @@ struct Index {
   private retryFailures: number = 0;
   /// 媒体线程当前按哪个代次解画面；`-1` 表示还没接上。
   private attachedGeneration: number = -1;
+  /// 在线状态订阅的编号：只认最近发出的那一次的回执
+  private presenceGeneration: number = 0;
+  private watchedGeneration: number = 0;
+  /// 画面大小/旋转/缩放稳定之后再要一次分辨率
+  private fitTimer: number = -1;
+  /// 最近一次要过的短边上限（`-1` 表示还没要过）
+  private requestedFit: number = -1;
   private visible: boolean = true;
   private soundUpdate: Promise<void> = Promise.resolve();
   private orientationChanged: boolean = false;
@@ -403,6 +447,10 @@ struct Index {
         const savedCodec = this.readSetting('video_codec');
         if (savedCodec === 'h264' || savedCodec === 'riv') {
           this.videoCodec = savedCodec;
+        }
+        const savedResolution = this.readSetting('resolution_mode');
+        if (savedResolution === 'auto' || savedResolution === 'native') {
+          this.resolutionMode = savedResolution;
         }
       } else {
         this.storageProblem = '设备记录暂时无法保存';
@@ -568,6 +616,45 @@ struct Index {
       this.store?.deleteSync(this.relayKey('last_code'));
     }
     this.flushSettings();
+    this.syncPresence();
+  }
+
+  /// 订阅已保存设备的在线状态（`watchDevices` → `devicePresence` 快照）。
+  /// 只有存着重连凭证的设备问得出来；其余的照旧显示"已配对"，不猜。
+  private syncPresence(): void {
+    if (this.handle === 0) {
+      return;
+    }
+    const devices: WatchedDevice[] = [];
+    for (const device of this.devices) {
+      const resume = this.readHost(device.code)?.resume;
+      if (resume && Array.isArray(resume) && resume.length === 16) {
+        devices.push({ code: Number(device.code), resume: resume });
+      }
+    }
+    if (devices.length === 0) {
+      this.watchedGeneration = 0;
+      this.onlineCodes = [];
+      this.offlineCodes = [];
+      return;
+    }
+    const generation = ++this.presenceGeneration;
+    this.watchedGeneration = generation;
+    airhand.call(this.handle, JSON.stringify({
+      cmd: 'watchDevices', generation: generation, devices: devices
+    })).catch(() => {
+      // 订阅失败不影响连接；下次连上中继会再问一遍
+    });
+  }
+
+  private presence(code: string): string {
+    if (this.onlineCodes.includes(code)) {
+      return '在线';
+    }
+    if (this.offlineCodes.includes(code)) {
+      return '离线';
+    }
+    return '已配对';
   }
 
   private hasDeviceColumns(): boolean {
@@ -975,11 +1062,27 @@ struct Index {
     } else if (event.type === 'server' && event.state) {
       this.relay = event.state.state;
       this.relayProblem = event.state.reason ? problemText(event.state.reason) : '';
-      if (this.relay === 'connected' && this.phase === 'reconnecting') {
-        this.scheduleReconnect(0);
+      if (this.relay === 'connected') {
+        // 连上（或者重连上）中继：重新问一遍谁在线
+        this.syncPresence();
+        if (this.phase === 'reconnecting') {
+          this.scheduleReconnect(0);
+        }
+      } else {
+        // 断了就不该拿旧快照说谁在线
+        this.watchedGeneration = 0;
+        this.onlineCodes = [];
+        this.offlineCodes = [];
       }
     } else if (event.type === 'hostOnline' && event.code === Number(this.activeCode) && this.phase === 'waiting') {
       this.scheduleReconnect(0);
+    } else if (event.type === 'devicePresence') {
+      if (event.generation !== this.watchedGeneration) {
+        // 之前的订阅：那时还没有现在这台设备，丢掉
+        return;
+      }
+      this.onlineCodes = (event.online ?? []).map((code: number) => String(code).padStart(6, '0'));
+      this.offlineCodes = (event.offline ?? []).map((code: number) => String(code).padStart(6, '0'));
     }
   }
 
@@ -1040,7 +1143,7 @@ struct Index {
         cmd: 'connect', code: code, resume: record?.resume ?? null, hostKey: record?.hostKey ?? null,
         pairing: !reconnecting && this.pairingFor === code && this.pairing ? this.pairing : null,
         // 握手必须明确说这是哪种会话；缺了它新版核心直接拒绝，不会退回桌面控制。
-        mode: { kind: 'desktop' },
+        mode: DESKTOP_MODE,
         failures: this.retryFailures,
         audio: this.visible && this.soundEnabled,
         settings: this.remoteQuality(this.selectedPreset(), record?.directTouch === true)
@@ -1292,6 +1395,11 @@ struct Index {
     this.currentDisplay = -1;
     this.currentGeneration = 0;
     this.attachedGeneration = -1;
+    if (this.fitTimer !== -1) {
+      clearTimeout(this.fitTimer);
+      this.fitTimer = -1;
+    }
+    this.requestedFit = -1;
     this.clearDisplayRequest();
     this.qualityPending = false;
   }
@@ -1371,9 +1479,89 @@ struct Index {
 
   private remoteQuality(preset: VideoPreset, directTouch: boolean): QualitySettings {
     const settings = preset.settings;
-    return { fps: settings.fps, bitrateKbps: settings.bitrateKbps, maxShort: settings.maxShort,
+    return { fps: settings.fps, bitrateKbps: settings.bitrateKbps,
+      // 原画不受限；适应屏幕时这个值只是画质上限，真正的上限在 `view` 里按手机屏幕算
+      maxShort: this.resolutionMode === 'native' ? 0 : settings.maxShort,
       adaptive: settings.adaptive, codec: this.videoCodec, drawCursor: !directTouch,
       rivVideoMask: settings.rivVideoMask };
+  }
+
+  /// 「适应屏幕」要的短边上限：画面在手机上占多少物理像素（再乘当前缩放）；`native` 时是 0。
+  private fitShort(): number {
+    if (this.resolutionMode === 'native') {
+      return 0;
+    }
+    const shortSide = Math.min(this.canvasWidth, this.canvasHeight);
+    if (!(shortSide > 0)) {
+      return 0;
+    }
+    const density = displayManager.getDefaultDisplaySync().densityPixels;
+    const pixels = shortSide * (density > 0 ? density : 1) * this.zoom;
+    return Math.round(Math.min(4096, Math.max(240, pixels)));
+  }
+
+  /// 画面大小、旋转、缩放或分辨率模式变了：等 400 ms 稳定之后再要一次
+  private scheduleViewFit(): void {
+    if (this.fitTimer !== -1) {
+      clearTimeout(this.fitTimer);
+      this.fitTimer = -1;
+    }
+    if (this.phase !== 'live') {
+      return;
+    }
+    this.fitTimer = setTimeout(() => {
+      this.fitTimer = -1;
+      this.applyViewFit();
+    }, 400);
+  }
+
+  /// 按现在的取景要一次传输分辨率。被控端和画质设置里的上限取较严的，所以这里只是再收一收。
+  private applyViewFit(): void {
+    if (this.phase !== 'live' || this.sid === 0 || this.currentDisplay < 0) {
+      return;
+    }
+    const maxShort = this.fitShort();
+    if (maxShort === this.requestedFit) {
+      return;
+    }
+    const sid = this.sid;
+    const streams: StreamView[] = [{ display: this.currentDisplay, maxShort: maxShort }];
+    this.requestedFit = maxShort;
+    this.pictureCommand(JSON.stringify({
+      cmd: 'view', sid: sid, streams: streams
+    })).then((ok: boolean) => {
+      if (!ok && this.sid === sid) {
+        // 没成功就别记住这次，下次变化还会再要
+        this.requestedFit = -1;
+      }
+    }).catch(() => {
+      this.requestedFit = -1;
+    });
+  }
+
+  private setResolutionMode(mode: string): void {
+    if (this.resolutionMode === mode) {
+      return;
+    }
+    this.resolutionMode = mode;
+    this.requestedFit = -1;
+    try {
+      this.store?.putSync('resolution_mode', mode);
+      this.flushSettings();
+    } catch {
+      this.storageProblem = '画质设置暂时无法保存';
+    }
+    if (this.phase === 'live' && this.sid !== 0) {
+      // 上限（画质设置）变了要重新协商，尺寸也要重新要
+      const sid = this.sid;
+      this.pictureCommand(JSON.stringify({ cmd: 'settings', sid: sid,
+        settings: this.remoteQuality(this.selectedPreset(), this.direct) })).then((ok: boolean) => {
+        if (!ok && this.sid === sid) {
+          this.pictureProblem = '分辨率设置未生效，请重试';
+        }
+      }).catch(() => {});
+      this.applyViewFit();
+    }
   }
 
   /// 原生层画不出无损桌面：改用 H.264 并记住，下次连接不再先试一遍。
@@ -1462,6 +1650,9 @@ struct Index {
       this.attachSurface();
     }
     this.pictureCommand(JSON.stringify({ cmd: 'viewReady', sid: this.sid, shown: shown }));
+    // 新的一路画面：按现在的取景重新要一次传输分辨率
+    this.requestedFit = -1;
+    this.scheduleViewFit();
   }
 
   private clearDisplayRequest(): void {
@@ -1485,9 +1676,8 @@ struct Index {
       this.pictureProblem = '电脑暂未确认切换显示器';
     }, 4000);
     // 新版核心没有 `display` 命令：要看哪几路画面统一走 `view`（每路带短边上限，0 = 不限）。
-    const ok = await this.pictureCommand(JSON.stringify({
-      cmd: 'view', sid: sid, streams: [{ display: display.index, maxShort: 0 }]
-    }));
+    const streams: StreamView[] = [{ display: display.index, maxShort: this.fitShort() }];
+    const ok = await this.pictureCommand(JSON.stringify({ cmd: 'view', sid: sid, streams: streams }));
     if (!ok && this.sid === sid && this.pendingDisplay === display.index) {
       this.clearDisplayRequest();
       this.pictureProblem = '显示器未切换，请重试';
@@ -1875,11 +2065,16 @@ struct Index {
   }
 
   private setViewport(zoom: number, x: number, y: number): void {
+    const previousZoom = this.zoom;
     this.zoom = clamp(zoom, 1, 3);
     const pan = clampOffset(this.canvasWidth, this.canvasHeight, this.pictureWidth(), this.pictureHeight(),
       this.zoom, x, y);
     this.panX = pan.x;
     this.panY = pan.y;
+    // 放大之后一个屏幕像素对应的画面像素更少：等手势停下来再要更清晰的画面
+    if (this.zoom !== previousZoom) {
+      this.scheduleViewFit();
+    }
   }
 
   private keepViewportFocus(previousWidth: number, previousHeight: number): void {
@@ -1914,6 +2109,8 @@ struct Index {
     this.canvasWidth = width;
     this.canvasHeight = height;
     this.keepViewportFocus(previousWidth, previousHeight);
+    // 旋转、折叠、分屏之后画面大小变了：稳定下来再要一次合适的分辨率
+    this.scheduleViewFit();
   }
 
   private resetViewport(): void {
@@ -2385,8 +2582,10 @@ struct Index {
           Text(device.name).fontColor(INK).fontSize(16).fontWeight(FontWeight.Medium).width('100%')
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
           Row({ space: 5 }) {
-            Column().width(6).height(6).borderRadius(3).backgroundColor(device.code === this.activeCode && this.phase === 'live' ? ACCENT : MUTED);
-            Text((device.code === this.activeCode && this.phase === 'live' ? '当前会话' : '已配对') +
+            Column().width(6).height(6).borderRadius(3).backgroundColor(
+              device.code === this.activeCode && this.phase === 'live' ? ACCENT :
+                (this.onlineCodes.includes(device.code) ? ACCENT : MUTED));
+            Text((device.code === this.activeCode && this.phase === 'live' ? '当前会话' : this.presence(device.code)) +
               (device.directTouch ? ' · 直触' : ' · 触控板')).fontColor(MUTED).fontSize(12).maxLines(1);
           }.width('100%');
         }.alignItems(HorizontalAlign.Start).layoutWeight(1);
@@ -2435,7 +2634,8 @@ struct Index {
       }
       ForEach(this.devices, (device: SavedDevice, index: number) => {
         this.DeviceCard(device, index === 0 && !this.manageDevices);
-      }, (device: SavedDevice, index: number) => `${device.code}:${device.directTouch}:${device.name}:${index}`);
+      }, (device: SavedDevice, index: number) =>
+        `${device.code}:${device.directTouch}:${device.name}:${index}:${this.presence(device.code)}`);
       if (this.storageProblem) {
         Text(this.storageProblem).fontColor(ERROR).fontSize(13).width('100%');
       }
@@ -2665,8 +2865,19 @@ struct Index {
             .onClick(() => this.changePreset(preset));
         }, (preset: VideoPreset) => preset.id);
       }.width('100%');
+      Row({ space: 6 }) {
+        ForEach(RESOLUTION_CHOICES, (choice: ResolutionChoice) => {
+            Button(choice.title, { type: ButtonType.Normal }).height(40).layoutWeight(1).borderRadius(8)
+              .fontSize(13).backgroundColor(FIELD).fontColor(this.resolutionMode === choice.id ? ACCENT : INK)
+              .enabled(this.resolutionMode !== choice.id)
+              .accessibilityText(choice.id === 'auto' ? '传输分辨率适应屏幕' : '传输分辨率原画')
+              .onClick(() => this.setResolutionMode(choice.id));
+          }, (choice: ResolutionChoice) => choice.id);
+      }.width('100%');
       if (this.videoWidth > 0 && this.videoHeight > 0) {
-        Text(`当前画面 ${this.videoWidth}×${this.videoHeight}`).fontColor(MUTED).fontSize(12).width('100%');
+        Text(`当前画面 ${this.videoWidth}×${this.videoHeight}` +
+          (this.resolutionMode === 'auto' ? ` · 屏幕短边 ${this.fitShort()} px` : ' · 原画不限'))
+          .fontColor(MUTED).fontSize(12).width('100%');
       }
     }.width('100%');
   }
